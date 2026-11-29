@@ -26,6 +26,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::core::{HSTRING, Interface};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
@@ -41,6 +42,7 @@ use windows::Win32::Graphics::Gdi::{
     UpdateWindow, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::System::Registry::{RegDeleteValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
@@ -372,6 +374,62 @@ fn log(msg: &str) {
 /// Convenience alias so startup helpers can use `?` with any error type.
 type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// True when `--flyout` was requested for this launch.
+fn launch_wants_flyout() -> bool {
+    std::env::args().any(|a| a == "--flyout")
+}
+
+/// Bring the already-running window to the front and tell it to show itself.
+/// Returns false when no instance window exists yet.
+fn activate_existing_instance() -> bool {
+    let class_w = wide(CLS_MAIN);
+    let hwnd = match unsafe {
+        FindWindowW(
+            windows::core::PCWSTR(class_w.as_ptr()),
+            windows::core::PCWSTR::null(),
+        )
+    } {
+        Ok(hwnd) if !hwnd.0.is_null() => hwnd,
+        _ => return false,
+    };
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        // The second process holds the foreground right the shell granted it,
+        // so it can raise the running window even though that window is idle.
+        let message = if launch_wants_flyout() {
+            WM_TRAY_CLICK
+        } else {
+            WM_TRAY_SETTINGS
+        };
+        let _ = PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0));
+    }
+    log("another instance is running; activating the existing window");
+    true
+}
+
+/// Claim the single-instance mutex.
+///
+/// Returns true when another process already owns it (this process should
+/// activate that instance and exit).
+fn claim_single_instance() -> bool {
+    let name = wide(r"Local\LuminaSingleInstance");
+    unsafe {
+        let _ = SetLastError(windows::Win32::Foundation::ERROR_SUCCESS);
+    }
+    match unsafe { CreateMutexW(None, false, windows::core::PCWSTR(name.as_ptr())) } {
+        Ok(_handle) => unsafe { GetLastError() == ERROR_ALREADY_EXISTS },
+        Err(e) => {
+            log(&format!("single-instance mutex failed: {e}"));
+            false
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -403,6 +461,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if std::env::args().any(|a| a == "--keep-flyout") {
         KEEP_FLYOUT.store(1, Ordering::Relaxed);
+    }
+
+    // A second launch must not create a second tray icon or scheduler.
+    if claim_single_instance() {
+        for _ in 0..20 {
+            if activate_existing_instance() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        return Ok(());
     }
 
     let (mut cfg, warning) = Config::load();
