@@ -1,0 +1,16 @@
+# 构建产物
+/target/
+
+# 本地恢复存档（损坏源码与旧构建，仅本地保留）
+/_recovery/
+
+# 早期图标实验素材（当前图标由代码绘制，不使用这些文件）
+/assets/
+
+# 运行时文件
+*.log
+lumina.json
+
+# 系统文件
+.DS_Store
+Thumbs.db
