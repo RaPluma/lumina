@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Easing {
     Linear,
     OutQuad,
@@ -16,6 +16,53 @@ pub enum Easing {
     InOutQuad,
     InOutSine,
     OutSine,
+    /// CSS-style cubic bezier: control points (x1, y1, x2, y2), both x in 0..1.
+    Bezier(f32, f32, f32, f32),
+}
+
+/// Evaluate `y` for progress `x` on the cubic bezier (0,0)-(x1,y1)-(x2,y2)-(1,1).
+///
+/// Solves `x(u) = t` with Newton-Raphson (three refinements, bisection fallback)
+/// then reads `y(u)`; the same approach browsers use for `cubic-bezier()`.
+fn cubic_bezier(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let cx = 3.0 * x1;
+    let bx = 3.0 * (x2 - x1) - cx;
+    let ax = 1.0 - cx - bx;
+    let cy = 3.0 * y1;
+    let by = 3.0 * (y2 - y1) - cy;
+    let ay = 1.0 - cy - by;
+    let sample_x = |u: f32| ((ax * u + bx) * u + cx) * u;
+    let sample_dx = |u: f32| (3.0 * ax * u + 2.0 * bx) * u + cx;
+    let sample_y = |u: f32| ((ay * u + by) * u + cy) * u;
+
+    let mut u = t;
+    for _ in 0..4 {
+        let x = sample_x(u) - t;
+        if x.abs() < 1e-5 {
+            return sample_y(u);
+        }
+        let dx = sample_dx(u);
+        if dx.abs() < 1e-6 {
+            break;
+        }
+        u = (u - x / dx).clamp(0.0, 1.0);
+    }
+    // Bisection over u when Newton stalled (degenerate control points).
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    let mut u = t;
+    for _ in 0..24 {
+        let x = sample_x(u);
+        if (x - t).abs() < 1e-5 {
+            break;
+        }
+        if x < t {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = (lo + hi) * 0.5;
+    }
+    sample_y(u)
 }
 
 pub fn ease(curve: Easing, t: f32) -> f32 {
@@ -33,6 +80,7 @@ pub fn ease(curve: Easing, t: f32) -> f32 {
         }
         Easing::InOutSine => -((std::f32::consts::PI * t).cos() - 1.0) * 0.5,
         Easing::OutSine => (std::f32::consts::PI * t * 0.5).sin(),
+        Easing::Bezier(x1, y1, x2, y2) => cubic_bezier(t, x1, y1, x2, y2),
     }
 }
 
@@ -74,9 +122,12 @@ pub const SLIDER: Motion = Motion::new(140.0, Easing::OutCubic);
 pub const SLIDE: Motion = Motion::new(160.0, Easing::OutCubic);
 /// Pressing a slider grows its knob; releasing settles it back.
 pub const PRESS: Motion = Motion::new(130.0, Easing::OutQuad);
-/// Pulse menus open with `MotionSpec{120.0f, OutQuad}` and travel
-/// `MenuTravelDip` (8 DIP) while fading in (`fluent_menu.cpp:2646`).
-pub const FLYOUT: Motion = Motion::new(120.0, Easing::OutQuad);
+/// Flyout open: 200 ms cubic-bezier(0.1, 0.9, 0.2, 1.0). Fast start, long
+/// settle — the curve Windows 11 uses for flyout/popup reveals.
+pub const FLYOUT: Motion = Motion::new(200.0, Easing::Bezier(0.1, 0.9, 0.2, 1.0));
+/// Flyout dismiss: 140 ms ease-in cubic-bezier(0.4, 0.0, 0.9, 0.55) so it
+/// accelerates away instead of lingering.
+pub const FLYOUT_CLOSE: Motion = Motion::new(140.0, Easing::Bezier(0.4, 0.0, 0.9, 0.55));
 /// `motion::MenuTravelDip`
 pub const MENU_TRAVEL_DIP: f32 = 8.0;
 
@@ -138,6 +189,28 @@ mod tests {
                 previous = v;
             }
         }
+    }
+
+    #[test]
+    fn bezier_matches_endpoints_and_is_monotonic() {
+        let curve = Easing::Bezier(0.1, 0.9, 0.2, 1.0);
+        assert!((ease(curve, 0.0)).abs() < 1e-3);
+        assert!((ease(curve, 1.0) - 1.0).abs() < 1e-3);
+        // Same shape as a linear curve when control points sit on the diagonal.
+        for i in 0..=10 {
+            let t = i as f32 / 10.0;
+            let linear = ease(Easing::Bezier(0.0, 0.0, 1.0, 1.0), t);
+            assert!((linear - t).abs() < 1e-3, "linear bezier at {t} was {linear}");
+        }
+        let mut previous = 0.0;
+        for i in 0..=20 {
+            let v = ease(curve, i as f32 / 20.0);
+            assert!(v + 1e-3 >= previous, "bezier went backwards at {i}");
+            previous = v;
+        }
+        // Ease-in-out symmetrical curve is ~0.5 at the midpoint.
+        let mid = ease(Easing::Bezier(0.42, 0.0, 0.58, 1.0), 0.5);
+        assert!((mid - 0.5).abs() < 0.02, "midpoint was {mid}");
     }
 
     #[test]

@@ -55,7 +55,7 @@ RegisterHotKey, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL,
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use config::{format_hhmm, parse_hhmm, ApplyMode, Config, ThemeMode};
-use motion::{Motion, Tween, FLYOUT, HOVER, MENU_TRAVEL_DIP, PRESS, SLIDE, SLIDER, SWITCH};
+use motion::{Motion, Tween, FLYOUT, FLYOUT_CLOSE, HOVER, MENU_TRAVEL_DIP, PRESS, SLIDE, SLIDER, SWITCH};
 use render::Renderer;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
@@ -294,6 +294,10 @@ struct App {
     caption_hover: u32,
     flyout_visible: bool,
     flyout_fading: bool,
+    /// True while the dismiss animation is playing; the window is still
+    /// visible and fades/ slides out before it is actually hidden.
+    flyout_closing: bool,
+    flyout_close_started: Option<Instant>,
     names: Vec<String>,
     vals: Vec<f32>,
     sup: Vec<bool>,
@@ -515,6 +519,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             caption_hover: 0,
             flyout_visible: false,
             flyout_fading: false,
+            flyout_closing: false,
+            flyout_close_started: None,
             names: Vec::new(),
             vals: Vec::new(),
             sup: Vec::new(),
@@ -850,6 +856,7 @@ fn make_tray(hwnd: HWND) -> BoxResult<TrayIcon> {
     let switch_id = switch_now.id().clone();
     let quit_id = quit_item.id().clone();
     std::thread::spawn(move || {
+        let mut last_post: Option<Instant> = None;
         let post = |msg: u32| {
             unsafe {
                 let _ = PostMessageW(Some(HWND(raw as *mut core::ffi::c_void)), msg, WPARAM(0), LPARAM(0));
@@ -864,7 +871,15 @@ fn make_tray(hwnd: HWND) -> BoxResult<TrayIcon> {
                 } = event
                 {
                     if button == MouseButton::Left && button_state == MouseButtonState::Up {
-                        post(WM_TRAY_CLICK);
+                        // The shell emits extra Up/DoubleClick events for one
+                        // physical click; keep a single toggle per press.
+                        let duplicate = last_post
+                            .map(|t| t.elapsed() < Duration::from_millis(350))
+                            .unwrap_or(false);
+                        if !duplicate {
+                            last_post = Some(Instant::now());
+                            post(WM_TRAY_CLICK);
+                        }
                     }
                 }
             }
@@ -951,8 +966,29 @@ fn show_flyout() {
         app.flyout.size = (w as f32 / dpi, h as f32 / dpi);
         app.flyout.dpi = dpi;
         ensure_renderer(&mut app.flyout);
+        let animate = animations_enabled();
+        let travel = if animate {
+            (MENU_TRAVEL_DIP * dpi).round() as i32
+        } else {
+            0
+        };
+        // Start transparent and one travel-step lower so the very first visible
+        // frame already matches the animation, instead of flashing in place.
+        if animate {
+            if let Some(r) = app.flyout.renderer.as_mut() {
+                r.set_visual_opacity(0.0);
+            }
+        }
         unsafe {
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y + travel,
+                w,
+                h,
+                SWP_SHOWWINDOW,
+            );
             if let Some(r) = app.flyout.renderer.as_mut() {
                 let _ = r.resize(w as u32, h as u32, dpi);
             }
@@ -964,12 +1000,16 @@ fn show_flyout() {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         app.flyout_visible = true;
-        // Start the open animation slightly lower and transparent.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), HIDE_TIMER_ID);
+        }
         app.flyout_base = (x, y, w, h);
-        app.flyout_anim = if animations_enabled() { 0.0 } else { 1.0 };
+        app.flyout_anim = if animate { 0.0 } else { 1.0 };
         app.flyout_started = Some(Instant::now());
         app.flyout_fading = false;
-        if animations_enabled() {
+        app.flyout_closing = false;
+        app.flyout_close_started = None;
+        if animate {
             if let Some(r) = app.flyout.renderer.as_mut() {
                 r.set_visual_opacity(0.0);
             }
@@ -1848,19 +1888,46 @@ fn audio_test() -> BoxResult<()> {
 }
 
 fn hide_flyout() {
+    let mut immediate = false;
     APP.with(|slot| {
         let Ok(mut guard) = slot.try_borrow_mut() else { return };
-        if let Some(app) = guard.as_mut() {
-            if app.flyout_visible {
-                unsafe {
-                    let _ = ShowWindow(app.flyout.hwnd, SW_HIDE);
-                }
-                app.flyout_visible = false;
-                app.flyout_fading = false;
-                app.dragging = None;
-            if let Some(r) = app.flyout.renderer.as_mut() { r.set_visual_opacity(1.0); }
-            }
+        let Some(app) = guard.as_mut() else { return };
+        if !app.flyout_visible || app.flyout_closing {
+            return;
         }
+        if animations_enabled() {
+            app.flyout_closing = true;
+            app.flyout_close_started = Some(Instant::now());
+            app.dragging = None;
+            ensure_anim();
+        } else {
+            immediate = true;
+        }
+    });
+    if immediate {
+        finish_hide_flyout();
+    }
+}
+
+/// Commit an animated dismiss: hide the window and reset the visual state so
+/// the next open starts from a clean slate.
+fn finish_hide_flyout() {
+    APP.with(|slot| {
+        let Ok(mut g) = slot.try_borrow_mut() else { return };
+        let Some(app) = g.as_mut() else { return };
+        unsafe {
+            let _ = ShowWindow(app.flyout.hwnd, SW_HIDE);
+        }
+        if let Some(r) = app.flyout.renderer.as_mut() {
+            r.set_visual_opacity(1.0);
+        }
+        app.flyout_visible = false;
+        app.flyout_closing = false;
+        app.flyout_close_started = None;
+        app.flyout_fading = false;
+        app.flyout_anim = 1.0;
+        app.flyout_started = None;
+        app.dragging = None;
     });
 }
 
@@ -1869,7 +1936,7 @@ fn toggle_flyout() {
     let visible = APP.with(|slot| {
         slot.try_borrow()
             .ok()
-            .and_then(|g| g.as_ref().map(|a| a.flyout_visible))
+.and_then(|g| g.as_ref().map(|a| a.flyout_visible && !a.flyout_closing))
             .unwrap_or(false)
     });
     if visible {
@@ -1989,6 +2056,7 @@ fn stop_anim() {
 
 /// Advances every tween and moves/fades the flyout while it opens.
 fn anim_tick() {
+    let mut hide_after_anim = false;
     let mut busy = false;
     let mut flyout: Option<(i32, i32, i32, i32, f32)> = None;
     APP.with(|slot| {
@@ -2022,21 +2090,46 @@ fn anim_tick() {
             busy = true;
         }
 
-        if app.flyout_visible && app.flyout_anim < 0.999 {
-            let elapsed = app
-                .flyout_started
-                .map(|t| t.elapsed().as_secs_f32())
-                .unwrap_or(1.0);
-            // Pulse menus open with 120 ms OutQuad over an 8 DIP travel (`fluent_menu.cpp:2646`).
-            let eased = FLYOUT.progress(Duration::from_secs_f32(elapsed));
-            let linear = (elapsed * 1000.0 / FLYOUT.duration_ms).clamp(0.0, 1.0);
-            app.flyout_anim = eased;
-            if let Some(r) = app.flyout.renderer.as_mut() { r.set_visual_opacity(eased); }
-            busy = linear < 1.0;
-            let dpi = app.flyout.dpi;
-            let offset = ((1.0 - eased) * MENU_TRAVEL_DIP * dpi) as i32;
-            let (x, y, w, h) = app.flyout_base;
-            flyout = Some((x, y + offset, w, h, eased));
+        if app.flyout_visible {
+            if app.flyout_closing {
+                // Dismiss: 140 ms ease-in bezier, fading while sliding the panel
+                // down by the same 8 DIP the open animation travels.
+                let elapsed = app
+                    .flyout_close_started
+                    .map(|t| t.elapsed())
+                    .unwrap_or(Duration::from_secs(1));
+                let eased = FLYOUT_CLOSE.progress(elapsed);
+                if let Some(r) = app.flyout.renderer.as_mut() {
+                    r.set_visual_opacity((1.0 - eased).clamp(0.0, 1.0));
+                }
+                let dpi = app.flyout.dpi;
+                let offset = (eased * MENU_TRAVEL_DIP * dpi) as i32;
+                let (x, y, w, h) = app.flyout_base;
+                flyout = Some((x, y + offset, w, h, 1.0 - eased));
+                if FLYOUT_CLOSE.finished(elapsed) {
+                    hide_after_anim = true;
+                } else {
+                    busy = true;
+                }
+            } else if app.flyout_anim < 0.999 {
+                let elapsed = app
+                    .flyout_started
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(1.0);
+                // Open: 200 ms cubic-bezier(0.1, 0.9, 0.2, 1.0) over an 8 DIP
+                // travel while fading in.
+                let eased = FLYOUT.progress(Duration::from_secs_f32(elapsed));
+                let linear = (elapsed * 1000.0 / FLYOUT.duration_ms).clamp(0.0, 1.0);
+                app.flyout_anim = eased;
+                if let Some(r) = app.flyout.renderer.as_mut() {
+                    r.set_visual_opacity(eased);
+                }
+                busy = linear < 1.0;
+                let dpi = app.flyout.dpi;
+                let offset = ((1.0 - eased) * MENU_TRAVEL_DIP * dpi) as i32;
+                let (x, y, w, h) = app.flyout_base;
+                flyout = Some((x, y + offset, w, h, eased));
+            }
         }
 
         if let Some((_, started)) = &app.toast {
@@ -2051,6 +2144,10 @@ fn anim_tick() {
         unsafe {
             let _ = SetWindowPos(fly, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         }
+    }
+
+    if hide_after_anim {
+        finish_hide_flyout();
     }
 
     if busy {
@@ -2490,10 +2587,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_KILLFOCUS => {
             if is_flyout && KEEP_FLYOUT.load(Ordering::Relaxed) == 0 {
-                // Clicking the tray icon steals focus before the click event
-                // arrives; decide after a short delay instead of hiding at once.
-                unsafe {
-                    let _ = SetTimer(Some(hwnd), HIDE_TIMER_ID, 180, None);
+                // The click that opened the flyout also steals focus for a
+                // moment; only arm the delayed hide once it has settled.
+                let fresh = APP.with(|slot| {
+                    slot.try_borrow()
+                        .ok()
+                        .and_then(|g| {
+                            g.as_ref().map(|a| {
+                                a.flyout_started
+                                    .map(|t| t.elapsed() < Duration::from_millis(250))
+                                    .unwrap_or(false)
+                            })
+                        })
+                        .unwrap_or(false)
+                });
+                if !fresh {
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), HIDE_TIMER_ID, 180, None);
+                    }
                 }
             }
             LRESULT(0)
