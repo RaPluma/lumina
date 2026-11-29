@@ -91,6 +91,8 @@ const WM_TRAY_SWITCH: u32 = WM_APP + 4;
 
 const TIMER_ID: usize = 1;
 /// Same slot Pulse uses (`app_messages.h`): one display frame of motion.
+/// One-shot timer that hides the flyout after it loses focus.
+const HIDE_TIMER_ID: usize = 2;
 const WM_FRAME_PUMP: u32 = WM_APP + 67;
 const TIMER_MS: u32 = 30_000;
 const HOTKEY_ID: i32 = 1;
@@ -98,6 +100,7 @@ const HOTKEY_ID: i32 = 1;
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static FLYOUT_HWND: AtomicIsize = AtomicIsize::new(0);
 static KEEP_FLYOUT: AtomicIsize = AtomicIsize::new(0);
+
 
 // --------------------------------------------------------------- background --
 
@@ -402,6 +405,7 @@ fn activate_existing_instance() -> bool {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let _ = SetForegroundWindow(hwnd);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
         // The second process holds the foreground right the shell granted it,
         // so it can raise the running window even though that window is idle.
         let message = if launch_wants_flyout() {
@@ -834,6 +838,9 @@ fn make_tray(hwnd: HWND) -> BoxResult<TrayIcon> {
     let icon = tray_icon::Icon::from_rgba(icon::render_rgba(32), 32, 32)?;
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        // Left click must toggle the flyout, not open the context menu:
+        // the menu would steal focus and make the flyout flash shut.
+        .with_menu_on_left_click(false)
         .with_tooltip("Lumina")
         .with_icon(icon)
         .build()?;
@@ -1831,6 +1838,7 @@ fn hide_flyout() {
 }
 
 fn toggle_flyout() {
+    
     let visible = APP.with(|slot| {
         slot.try_borrow()
             .ok()
@@ -2145,6 +2153,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             quit();
             return LRESULT(0);
         }
+        WM_TIMER if wparam.0 == HIDE_TIMER_ID => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), HIDE_TIMER_ID);
+            }
+            let still_unfocused = APP.with(|slot| {
+                slot.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|a| a.flyout.hwnd))
+                    .map(|fly| unsafe { GetForegroundWindow() } != fly)
+                    .unwrap_or(false)
+            });
+            if still_unfocused {
+                hide_flyout();
+            }
+            return LRESULT(0);
+        }
+
         WM_TIMER if wparam.0 == TIMER_ID => {
             tick();
             return LRESULT(0);
@@ -2438,7 +2463,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_KILLFOCUS => {
             if is_flyout && KEEP_FLYOUT.load(Ordering::Relaxed) == 0 {
-                hide_flyout();
+                // Clicking the tray icon steals focus before the click event
+                // arrives; decide after a short delay instead of hiding at once.
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), HIDE_TIMER_ID, 180, None);
+                }
             }
             LRESULT(0)
         }
