@@ -16,6 +16,9 @@ use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_
 const FRIENDLY_NAME_KEY: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
 /// The adapter/driver name Windows shows in parentheses, e.g. "Realtek(R) Audio".
 const INTERFACE_NAME_KEY: &str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6";
+/// Physical device name Windows puts in front of the adapter, e.g. "HECATE G1200"
+/// for a USB speaker whose audio adapter is the Intel Smart Sound stack.
+const DEVICE_NAME_KEY: &str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},26";
 
 pub struct AudioDevice {
     pub id: String,
@@ -78,7 +81,8 @@ fn registry_name(guid: &str) -> Option<String> {
     );
     let key_w: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
     let endpoint = registry_string(&key_w, FRIENDLY_NAME_KEY);
-    let adapter = registry_string(&key_w, INTERFACE_NAME_KEY);
+    let adapter = registry_string(&key_w, DEVICE_NAME_KEY)
+        .or_else(|| registry_string(&key_w, INTERFACE_NAME_KEY));
     match (endpoint, adapter) {
         (Some(endpoint), Some(adapter)) => {
             if endpoint.contains(&adapter) || adapter.is_empty() {
