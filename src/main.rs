@@ -49,7 +49,8 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL,
+RegisterHotKey, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL,
+    TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -286,6 +287,8 @@ struct App {
     status: String,
     toast: Option<(String, Instant)>,
     hover: Target,
+    /// Hit-test code of the caption button under the pointer (0 = none).
+    caption_hover: u32,
     flyout_visible: bool,
     flyout_fading: bool,
     names: Vec<String>,
@@ -505,6 +508,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             status: theme::status_line(&cfg),
             toast: None,
             hover: Target::None,
+            caption_hover: 0,
             flyout_visible: false,
             flyout_fading: false,
             names: Vec::new(),
@@ -646,7 +650,7 @@ fn create_main_window(_cfg: &Config) -> BoxResult<HWND> {
             WS_EX_NOREDIRECTIONBITMAP,
             windows::core::PCWSTR(class_w.as_ptr()),
             windows::core::PCWSTR(title_w.as_ptr()),
-            WS_OVERLAPPEDWINDOW,
+            WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
             x,
             y,
             w,
@@ -657,6 +661,22 @@ fn create_main_window(_cfg: &Config) -> BoxResult<HWND> {
             None,
         )?
     };
+    // USER32 still adds WS_CAPTION to overlapped windows; strip it so DWM stops
+    // painting its own caption buttons over the hand-drawn title bar.
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let stripped = style & !(WS_CAPTION.0 as i32);
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, stripped);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
     Ok(hwnd)
 }
 
@@ -1191,6 +1211,40 @@ fn paint_main() {
                 }
             }
             text(r, "Lumina", &f.title, &b.text, 54.0, 10.0, 220.0, 30.0);
+
+            // ---- caption buttons (custom-drawn: the window paints its own
+            // title bar, so minimise/maximise/close need hover feedback here).
+            let zoomed = unsafe { IsZoomed(app.main.hwnd) }.as_bool();
+            let cap_pad = 7.0;
+            let cap_w = 46.0;
+            let cap_h = 48.0;
+            let close = (w - cap_pad - cap_w, 0.0, w - cap_pad, cap_h);
+            let maxi = (close.0 - cap_w, 0.0, close.0, cap_h);
+            let mini = (maxi.0 - cap_w, 0.0, maxi.0, cap_h);
+            let hovered = app.caption_hover;
+            for (index, rect, kind) in [
+                (0u32, mini, 0u8),
+                (1u32, maxi, if zoomed { 2u8 } else { 1u8 }),
+                (2u32, close, 3u8),
+            ] {
+                let hit = match index {
+                    0 => HTMINBUTTON as u32,
+                    1 => HTMAXBUTTON as u32,
+                    _ => HTCLOSE as u32,
+                };
+                let is_hover = hovered == hit;
+                let is_close = index == 2;
+                if is_hover {
+                    let bg = rr(rect.0 + 1.0, 8.0, rect.2 - 1.0, 40.0, 5.0);
+                    if is_close {
+                        fill_color(ctx, b, bg, rgba(0.76, 0.17, 0.11, 1.0));
+                    } else {
+                        hover_fill(ctx, b, bg, 1.0);
+                    }
+                }
+                let brush = if is_hover && is_close { &b.knob } else { &b.text2 };
+                caption_glyph(ctx, kind, rect, brush);
+            }
 
             // ---- master card: Light Switch ----
             let (ml, mt, mr, mb) = rects.master;
@@ -2127,6 +2181,85 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             apply_theme_now();
             return LRESULT(0);
         }
+        WM_NCLBUTTONDOWN => {
+            // With WS_CAPTION stripped USER32 no longer performs the caption
+            // actions for us, so run them here; returning HTSTATUS codes from
+            // WM_NCHITTEST keeps snap layouts working.
+            let hit = wparam.0 as u32;
+            if hit == HTCLOSE as u32 {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
+            }
+            if hit == HTMAXBUTTON as u32 {
+                let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+                unsafe {
+                    let _ = ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
+                }
+                return LRESULT(0);
+            }
+            if hit == HTMINBUTTON as u32 {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+                return LRESULT(0);
+            }
+            // HTCAPTION falls through to DefWindowProc for move / double-click.
+        }
+
+        WM_NCMOUSEMOVE => {
+            // The window draws its own caption buttons, so track which one the
+            // pointer is over and ask for a leave notification to clear it.
+            let hit = wparam.0 as u32;
+            let next = if hit == HTCLOSE as u32 {
+                HTCLOSE as u32
+            } else if hit == HTMAXBUTTON as u32 {
+                HTMAXBUTTON as u32
+            } else if hit == HTMINBUTTON as u32 {
+                HTMINBUTTON as u32
+            } else {
+                0
+            };
+            APP.with(|slot| {
+                if let Ok(mut g) = slot.try_borrow_mut() {
+                    if let Some(app) = g.as_mut() {
+                        if app.caption_hover != next {
+                            app.caption_hover = next;
+                            unsafe {
+                                let _ = InvalidateRect(Some(app.main.hwnd), None, false);
+                            }
+                        }
+                    }
+                }
+            });
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_NONCLIENT | TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut track);
+            }
+            return LRESULT(0);
+        }
+        WM_NCMOUSELEAVE => {
+            APP.with(|slot| {
+                if let Ok(mut g) = slot.try_borrow_mut() {
+                    if let Some(app) = g.as_mut() {
+                        if app.caption_hover != 0 {
+                            app.caption_hover = 0;
+                            unsafe {
+                                let _ = InvalidateRect(Some(app.main.hwnd), None, false);
+                            }
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+
         WM_SETTINGCHANGE => {
             refresh_look();
             return LRESULT(0);

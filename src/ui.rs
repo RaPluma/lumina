@@ -4,7 +4,7 @@
 use windows::core::{HSTRING, Interface};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    ID2D1Brush, ID2D1DeviceContext, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -547,4 +547,51 @@ pub fn hover_fill(
     let mut color = brushes.overlay_rgba;
     color.a *= t.clamp(0.0, 1.0);
     fill_color(ctx, brushes, rect, color);
+}
+
+/// Window caption glyphs, drawn as vectors so they always follow the Windows 11
+/// metrics (a 1 DIP stroke, 9 DIP square, 10 DIP rule).
+///
+/// `kind`: 0 = minimise, 1 = maximise, 2 = restore, 3 = close.
+pub fn caption_glyph(
+    ctx: &ID2D1DeviceContext,
+    kind: u8,
+    rect: (f32, f32, f32, f32),
+    brush: &ID2D1SolidColorBrush,
+) {
+    let cx = (rect.0 + rect.2) * 0.5;
+    let cy = (rect.1 + rect.3) * 0.5;
+    let half = 4.5f32;
+    let stroke = match unsafe { brush.cast::<ID2D1Brush>() } {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let point = |x: f32, y: f32| windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x, y };
+    let square = |left: f32, top: f32| windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+        left,
+        top,
+        right: left + half * 2.0,
+        bottom: top + half * 2.0,
+    };
+    unsafe {
+        match kind {
+            0 => {
+                let _ = ctx.DrawLine(point(cx - 5.0, cy), point(cx + 5.0, cy), &stroke, 1.0, None);
+            }
+            1 => {
+                let frame = square(cx - half, cy - half);
+                let _ = ctx.DrawRectangle(&frame, &stroke, 1.0, None);
+            }
+            2 => {
+                let back = square(cx - half - 1.5, cy - half - 1.5);
+                let front = square(cx - half + 1.5, cy - half + 1.5);
+                let _ = ctx.DrawRectangle(&back, &stroke, 1.0, None);
+                let _ = ctx.DrawRectangle(&front, &stroke, 1.0, None);
+            }
+            _ => {
+                let _ = ctx.DrawLine(point(cx - half, cy - half), point(cx + half, cy + half), &stroke, 1.0, None);
+                let _ = ctx.DrawLine(point(cx - half, cy + half), point(cx + half, cy - half), &stroke, 1.0, None);
+            }
+        }
+    }
 }
