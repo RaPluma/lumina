@@ -1719,16 +1719,6 @@ fn paint_flyout() {
                 22.0,
             );
 
-            if let Some((message, started)) = app.toast.as_ref() {
-                if started.elapsed() < Duration::from_secs(9) {
-                    let pill_x = FLYOUT_PAD + 2.0;
-                    let pill_w = theme_x1 - pill_x - 8.0;
-                    if pill_w > 80.0 {
-                        fill_color(ctx, b, rr(pill_x, footer_y + 3.0, pill_x + pill_w, footer_y + 31.0, 7.0), rgba(0.0, 0.45, 0.36, 0.92));
-                        text(r, message, &f.caption, &b.knob, pill_x + 10.0, footer_y + 9.0, pill_w - 20.0, 18.0);
-                    }
-                }
-            }
         }
         let _ = r.end();
     });
@@ -1931,7 +1921,7 @@ fn apply_theme_now() {
             }
             Err(e) => message = format!("切换失败：{e}"),
         }
-        app.toast = Some((message.clone(), Instant::now()));
+            // No toast: the highlighted row itself shows which output is live.
         app.status = status_text(app);
     });
     log(&format!("theme: {message}"));
