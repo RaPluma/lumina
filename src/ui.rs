@@ -35,6 +35,8 @@ pub fn rr(left: f32, top: f32, right: f32, bottom: f32, radius: f32) -> D2D1_ROU
 
 pub struct Formats {
     pub title: IDWriteTextFormat,
+    /// Flyout section heading: smaller than `title` but still semi-bold.
+    pub heading: IDWriteTextFormat,
     pub body: IDWriteTextFormat,
     pub caption: IDWriteTextFormat,
     pub value: IDWriteTextFormat,
@@ -149,6 +151,7 @@ pub fn build_formats(renderer: &Renderer) -> windows::core::Result<Formats> {
     };
     Ok(Formats {
         title: make(22.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        heading: make(15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
         body: make(13.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
         caption: make(11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
         value: make(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)?,

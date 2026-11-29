@@ -1531,7 +1531,7 @@ fn paint_flyout() {
             fill_color(ctx, b, rr(0.0, 0.0, w, h, 12.0), b.overlay_rgba);
             stroke(ctx, rr(0.5, 0.5, w - 0.5, h - 0.5, 12.0), &b.stroke);
 
-            text(r, "亮度", &f.title, &b.text, FLYOUT_PAD + 6.0, 14.0, 200.0, 24.0);
+            text(r, "显示器亮度", &f.heading, &b.text, FLYOUT_PAD + 6.0, 17.0, 240.0, 22.0);
 
             for i in 0..rows {
                 let top = FLYOUT_PAD + FLYOUT_HEAD + i as f32 * FLYOUT_ROW;
