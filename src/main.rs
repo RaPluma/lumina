@@ -2181,6 +2181,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             apply_theme_now();
             return LRESULT(0);
         }
+
         WM_NCLBUTTONDOWN => {
             // With WS_CAPTION stripped USER32 no longer performs the caption
             // actions for us, so run them here; returning HTSTATUS codes from
