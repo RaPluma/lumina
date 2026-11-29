@@ -1601,6 +1601,43 @@ fn paint_flyout() {
             );
             for (i, device) in app.devices.iter().enumerate() {
                 let y = audio_top + AUDIO_HEAD + i as f32 * AUDIO_ROW;
+                let (rx1, ry1, rx2, ry2) = (
+                    FLYOUT_PAD - 4.0,
+                    y - 2.0,
+                    w - FLYOUT_PAD + 4.0,
+                    y + AUDIO_ROW - 6.0,
+                );
+                let row = rr(rx1, ry1, rx2, ry2, 6.0);
+                if device.is_default {
+                    // Selected output: lift the row off the panel with a soft
+                    // shadow, a card fill and an accent edge.
+                    for (dy, alpha) in [(4.0f32, 0.12f32), (3.0, 0.18), (2.0, 0.24), (1.0, 0.30)] {
+                        fill_color(
+                            ctx,
+                            b,
+                            rr(rx1, ry1 + dy, rx2, ry2 + dy, 6.0),
+                            rgba(0.0, 0.0, 0.0, alpha),
+                        );
+                    }
+                    // Slightly lifted surface: dark theme gets a light wash,
+                    // light theme a neutral one, on top of the shadow.
+                    fill_color(
+                        ctx,
+                        b,
+                        row,
+                        if app.light {
+                            rgba(1.0, 1.0, 1.0, 0.85)
+                        } else {
+                            rgba(1.0, 1.0, 1.0, 0.07)
+                        },
+                    );
+                    stroke(ctx, row, &b.accent);
+                    fill(
+                        ctx,
+                        rr(rx1 + 2.0, ry1 + 6.0, rx1 + 4.5, ry2 - 6.0, 1.3),
+                        &b.accent,
+                    );
+                }
                 if hover(Target::Audio(i)) > 0.01 {
                     hover_fill(
                         ctx,

@@ -138,8 +138,15 @@ pub fn enumerate() -> Vec<AudioDevice> {
             });
         }
     }
-    // Stable order: default first, then by name.
-    out.sort_by(|a, b| b.is_default.cmp(&a.is_default).then(a.name.cmp(&b.name)));
+    // Deterministic order that never depends on which device is selected:
+    // name only, case-insensitively. Switching the default output must not
+    // reshuffle the list under the pointer.
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
     let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     for device in out.iter_mut() {
         let count = seen.entry(device.name.clone()).or_insert(0);
