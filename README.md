@@ -81,4 +81,5 @@ src/
 - 主题调度逻辑包含“手动覆盖窗口”：手动切换会一直保持到下一个日程切换点，随后恢复自动调度。
 - 亮度写入在后台线程执行，不会阻塞 UI。
 - 单实例：重复启动程序会激活已运行的窗口（带 `--flyout` 时直接打开小窗），不会产生第二个托盘图标或调度器。
+- 标题栏按钮自绘但仍返回原生非客户区命中码（HTCLOSE/HTMAXBUTTON/HTMINBUTTON），窗口保留 WS_CAPTION、去掉 WS_SYSMENU，所以最大化按钮悬停时 Windows 的吸附布局（Snap Layouts）浮窗仍然可用。
 - 系统要求：Windows 11（Mica Alt 需要 22H2+，DDC/CI 需要显示器支持）。

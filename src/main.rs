@@ -35,7 +35,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
@@ -650,7 +650,7 @@ fn create_main_window(_cfg: &Config) -> BoxResult<HWND> {
             WS_EX_NOREDIRECTIONBITMAP,
             windows::core::PCWSTR(class_w.as_ptr()),
             windows::core::PCWSTR(title_w.as_ptr()),
-            WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+            WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
             x,
             y,
             w,
@@ -661,22 +661,6 @@ fn create_main_window(_cfg: &Config) -> BoxResult<HWND> {
             None,
         )?
     };
-    // USER32 still adds WS_CAPTION to overlapped windows; strip it so DWM stops
-    // painting its own caption buttons over the hand-drawn title bar.
-    unsafe {
-        let style = GetWindowLongW(hwnd, GWL_STYLE);
-        let stripped = style & !(WS_CAPTION.0 as i32);
-        let _ = SetWindowLongW(hwnd, GWL_STYLE, stripped);
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
     Ok(hwnd)
 }
 
@@ -715,6 +699,15 @@ unsafe fn apply_backdrop(hwnd: HWND, light: bool) {
         DWMWA_USE_IMMERSIVE_DARK_MODE,
         &dark as *const i32 as *const core::ffi::c_void,
         std::mem::size_of::<i32>() as u32,
+    );
+    // Suppress the DWM accent caption band over our hand-drawn title bar.
+    // DWMWA_COLOR_NONE = 0xFFFFFFFE.
+    let no_caption: u32 = 0xFFFF_FFFE;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_CAPTION_COLOR,
+        &no_caption as *const u32 as *const core::ffi::c_void,
+        std::mem::size_of::<u32>() as u32,
     );
     // DWMSBT_TABBEDWINDOW == Mica Alt.
     let backdrop: i32 = 4;
@@ -2261,6 +2254,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return LRESULT(0);
         }
 
+        WM_NCACTIVATE => {
+            // Keep DWM animations, but never repaint the classic caption.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, LPARAM(-1)) };
+        }
+        0x00AE | 0x00AF => {
+            // WM_NCUAHDRAWCAPTION / WM_NCUAHDRAWFRAME: block legacy caption paint.
+            return LRESULT(0);
+        }
         WM_SETTINGCHANGE => {
             refresh_look();
             return LRESULT(0);
@@ -2309,11 +2310,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if is_flyout {
                 return LRESULT(HTCLIENT as isize);
             }
-            // Let the frame answer borders first.
-            let def = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-            if def.0 != HTCLIENT as isize {
-                return def;
-            }
+            // With WS_CAPTION restored DefWindowProc would report the classic
+            // caption bands, so compute every hit zone here instead.
             // WM_NCCALCSIZE = 0 kills the non-client area, so the caption
             // buttons DWM still paints need explicit hit rectangles. Windows 11
             // lays them out as a 46 DIP square group inset ~7 DIP from the
