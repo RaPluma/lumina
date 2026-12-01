@@ -83,10 +83,19 @@ use ui::*;
 const CLS_MAIN: &str = "LuminaMain";
 const CLS_FLYOUT: &str = "LuminaFlyout";
 
-const SIDEBAR_W: f32 = 208.0;
+/// Sidebar navigation pane, laid out like the PowerToys Settings app.
+const NAV_W: f32 = 216.0;
 const TITLE_H: f32 = 48.0;
-const ROW_H: f32 = 44.0;
-const NAV_TOP: f32 = 62.0;
+const NAV_TOP: f32 = 80.0;
+const NAV_ITEM_H: f32 = 40.0;
+const NAV_INSET: f32 = 8.0;
+
+/// Content pane: 24 DIP page padding around a PowerToys-style setting list.
+const PAGE_PAD: f32 = 24.0;
+const PAGE_TITLE_Y: f32 = 62.0;
+const PAGE_DESC_Y: f32 = 88.0;
+const ROWS_TOP: f32 = 140.0;
+const SETTINGS_ROW_H: f32 = 64.0;
 
 const FLYOUT_W: f32 = 392.0;
 const FLYOUT_PAD: f32 = 14.0;
@@ -323,10 +332,18 @@ enum Target {
     LockChooseFile,
     LockChooseFolder,
     LockRefresh,
-    LockBack,
     LockEndTask(usize),
     LockRestart(usize),
     LockRow(usize),
+    // ---- settings sidebar ----
+    NavGeneral,
+    NavSchedule,
+    NavApply,
+    NavLocksmith,
+    NavAbout,
+    // ---- about page links ----
+    AboutRepo,
+    AboutFolder,
 
 }
 
@@ -370,8 +387,11 @@ struct App {
     flyout_anim: f32,
     flyout_base: (i32, i32, i32, i32),
     light: bool,
-    /// `None` = settings page; `Some` = the file-locksmith page, whose rows are
-    /// whatever the last `find_holders` scan reported.
+    /// Page selected in the sidebar; the sidebar and its pages always exist, so
+    /// the locksmith scan data is kept separately from navigation state.
+    page: Page,
+    /// `None` = no scan yet; the locksmith page data, whatever the last
+    /// `find_holders` scan reported.
     locksmith: Option<locksmith::Scan>,
     lock_target: String,
     lock_expanded: Vec<bool>,
@@ -655,6 +675,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             flyout_anim: 1.0,
             flyout_base: (0, 0, 0, 0),
             light,
+            page: Page::General,
             locksmith: None,
             lock_target: String::new(),
             lock_expanded: Vec::new(),
@@ -1158,14 +1179,113 @@ fn show_flyout() {
 
 // ------------------------------------------------------------------ layout --
 
-struct ThemeRects {
-    master: (f32, f32, f32, f32),
-    master_switch: (f32, f32, f32, f32),
-    shortcut: (f32, f32, f32, f32),
+/// Pages reachable from the sidebar, in navigation order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Page {
+    General,
+    Schedule,
+    Apply,
+    Locksmith,
+    About,
+}
+
+const NAV_PAGES: [Page; 5] = [
+    Page::General,
+    Page::Schedule,
+    Page::Apply,
+    Page::Locksmith,
+    Page::About,
+];
+
+fn nav_target(page: Page) -> Target {
+    match page {
+        Page::General => Target::NavGeneral,
+        Page::Schedule => Target::NavSchedule,
+        Page::Apply => Target::NavApply,
+        Page::Locksmith => Target::NavLocksmith,
+        Page::About => Target::NavAbout,
+    }
+}
+
+/// Inverse of `nav_target`: the page a sidebar hit selects, if any.
+fn nav_page_of(target: Target) -> Option<Page> {
+    match target {
+        Target::NavGeneral => Some(Page::General),
+        Target::NavSchedule => Some(Page::Schedule),
+        Target::NavApply => Some(Page::Apply),
+        Target::NavLocksmith => Some(Page::Locksmith),
+        Target::NavAbout => Some(Page::About),
+        _ => None,
+    }
+}
+
+fn nav_label(page: Page) -> &'static str {
+    match page {
+        Page::General => "Light Switch",
+        Page::Schedule => "日程",
+        Page::Apply => "应用方式",
+        Page::Locksmith => "文件占用",
+        Page::About => "关于",
+    }
+}
+
+/// Segoe MDL2 Assets glyphs; the first item keeps the Light Switch identity.
+fn nav_glyph(page: Page) -> &'static str {
+    match page {
+        Page::General => "\u{E713}",
+        Page::Schedule => "\u{E787}",
+        Page::Apply => "\u{E771}",
+        Page::Locksmith => "\u{E72E}",
+        Page::About => "\u{E946}",
+    }
+}
+
+/// Page header copy: title plus one-line description.
+fn page_heading(page: Page) -> (&'static str, &'static str) {
+    match page {
+        Page::General => ("Light Switch", "按日出和日落自动切换 Windows 浅色/深色主题"),
+        Page::Schedule => ("日程", "计算切换时间：位置、偏移与今日时间表"),
+        Page::Apply => ("应用方式", "选择切换主题时需要应用的内容"),
+        Page::Locksmith => ("文件占用", "查看哪个进程正在使用文件或文件夹"),
+        Page::About => ("关于", "版本信息与项目链接"),
+    }
+}
+
+fn inside(r: (f32, f32, f32, f32), x: f32, y: f32) -> bool {
+    x >= r.0 && x <= r.2 && y >= r.1 && y <= r.3
+}
+
+/// Content pane bounds: right of the sidebar, inset by the page padding.
+fn content_x(w: f32) -> (f32, f32) {
+    let x0 = NAV_W + PAGE_PAD;
+    let x1 = (w - PAGE_PAD).max(x0 + 160.0);
+    (x0, x1)
+}
+
+/// Rect of one 64 DIP settings row, `index` rows below the page header.
+fn settings_row(x0: f32, x1: f32, index: usize) -> (f32, f32, f32, f32) {
+    let top = ROWS_TOP + index as f32 * SETTINGS_ROW_H;
+    (x0, top, x1, top + SETTINGS_ROW_H)
+}
+
+fn row_middle(row: (f32, f32, f32, f32)) -> f32 {
+    (row.1 + row.3) * 0.5
+}
+
+/// Control rectangles of the whole main window, recomputed on every paint and
+/// hit-test from the client size and the selected page.
+struct MainLayout {
+    /// One rect per `NAV_PAGES` entry.
+    nav: [(f32, f32, f32, f32); 5],
+    // ---- General ----
+    general_switch: (f32, f32, f32, f32),
+    autostart_switch: (f32, f32, f32, f32),
     shortcut_edit: (f32, f32, f32, f32),
-    schedule: (f32, f32, f32, f32),
-    extra: (f32, f32, f32, f32),
+    shortcut_keys_x: f32,
+    switch_now: (f32, f32, f32, f32),
+    // ---- Schedule ----
     location_btn: (f32, f32, f32, f32),
+    location_value: (f32, f32, f32, f32),
     lat_minus: (f32, f32, f32, f32),
     lat_plus: (f32, f32, f32, f32),
     lon_minus: (f32, f32, f32, f32),
@@ -1174,40 +1294,111 @@ struct ThemeRects {
     sr_plus: (f32, f32, f32, f32),
     ss_minus: (f32, f32, f32, f32),
     ss_plus: (f32, f32, f32, f32),
-    apply: (f32, f32, f32, f32),
-    autostart: (f32, f32, f32, f32),
-    switch_now: (f32, f32, f32, f32),
+    // ---- Apply ----
+    apply_seg: (f32, f32, f32, f32),
+    // ---- About ----
+    about_icon: (f32, f32, f32, f32),
+    about_repo: (f32, f32, f32, f32),
+    about_folder_row: (f32, f32, f32, f32),
+    about_folder: (f32, f32, f32, f32),
+    // ---- Locksmith ----
+    lock: LockLayout,
 }
 
-fn inside(r: (f32, f32, f32, f32), x: f32, y: f32) -> bool {
-    x >= r.0 && x <= r.2 && y >= r.1 && y <= r.3
-}
+fn main_layout(w: f32, h: f32, app: &App) -> MainLayout {
+    let (x0, x1) = content_x(w);
 
-fn theme_rects(w: f32) -> ThemeRects {
-    let l = 16.0;
-    let r = w - 16.0;
-    let schedule_top = 252.0;
-    let st = schedule_top;
-    let extra_top = st + 214.0 + 16.0;
-    ThemeRects {
-        master: (l, 56.0, r, 120.0),
-        master_switch: (r - 64.0, 76.0, r - 16.0, 104.0),
-        shortcut: (l, 154.0, r, 218.0),
-        shortcut_edit: (r - 64.0, 168.0, r - 32.0, 196.0),
-        schedule: (l, schedule_top, r, schedule_top + 214.0),
-        extra: (l, extra_top, r, extra_top + 66.0),
-        location_btn: (r - 108.0, st + 10.0, r - 16.0, st + 42.0),
-        lat_minus: (r - 360.0, st + 10.0, r - 330.0, st + 42.0),
-        lat_plus: (r - 292.0, st + 10.0, r - 262.0, st + 42.0),
-        lon_minus: (r - 250.0, st + 10.0, r - 220.0, st + 42.0),
-        lon_plus: (r - 182.0, st + 10.0, r - 152.0, st + 42.0),
-        sr_minus: (r - 296.0, st + 64.0, r - 264.0, st + 96.0),
-        sr_plus: (r - 224.0, st + 64.0, r - 192.0, st + 96.0),
-        ss_minus: (r - 120.0, st + 64.0, r - 88.0, st + 96.0),
-        ss_plus: (r - 48.0, st + 64.0, r - 16.0, st + 96.0),
-        apply: (l + 108.0, extra_top + 18.0, l + 108.0 + 192.0, extra_top + 48.0),
-        autostart: (w * 0.5 + 48.0, extra_top + 18.0, w * 0.5 + 96.0, extra_top + 46.0),
-        switch_now: (r - 216.0, extra_top + 18.0, r - 20.0, extra_top + 48.0),
+    let mut nav = [(0.0, 0.0, 0.0, 0.0); 5];
+    for (index, slot) in nav.iter_mut().enumerate() {
+        let top = NAV_TOP + index as f32 * NAV_ITEM_H;
+        *slot = (NAV_INSET, top, NAV_W - NAV_INSET, top + NAV_ITEM_H);
+    }
+
+    // 48x28 switch, trailing and vertically centred in its row.
+    let switch_rect = |row: (f32, f32, f32, f32)| {
+        let cy = row_middle(row);
+        (x1 - 16.0 - 48.0, cy - 14.0, x1 - 16.0, cy + 14.0)
+    };
+    // 32 DIP tall pill button, trailing and vertically centred.
+    let button_rect = |row: (f32, f32, f32, f32), width: f32| {
+        let cy = row_middle(row);
+        (x1 - 16.0 - width, cy - 16.0, x1 - 16.0, cy + 16.0)
+    };
+    // Number box: − 32 DIP | value | + 32 DIP, 104 DIP overall.
+    let stepper = |row: (f32, f32, f32, f32), left: f32| {
+        let cy = row_middle(row);
+        (
+            (left, cy - 16.0, left + 32.0, cy + 16.0),
+            (left + 72.0, cy - 16.0, left + 104.0, cy + 16.0),
+        )
+    };
+
+    // ---- General: four rows ----
+    let switch_row = settings_row(x0, x1, 0);
+    let autostart_row = settings_row(x0, x1, 1);
+    let shortcut_row = settings_row(x0, x1, 2);
+    let switch_now_row = settings_row(x0, x1, 3);
+    let shortcut_edit = {
+        let cy = row_middle(shortcut_row);
+        (x1 - 16.0 - 28.0, cy - 14.0, x1 - 16.0, cy + 14.0)
+    };
+    // Win(44) + Ctrl(44) + Shift(48) + D(28) with 6 DIP gaps = 182 DIP wide.
+    let shortcut_keys_x = shortcut_edit.0 - 10.0 - 182.0;
+
+    // ---- Schedule: 位置, optional inline location editor, two offsets ----
+    let location_row = settings_row(x0, x1, 0);
+    let editor_row = settings_row(x0, x1, 1);
+    let offset_index = if app.editing_location { 2 } else { 1 };
+    let sunrise_row = settings_row(x0, x1, offset_index);
+    let sunset_row = settings_row(x0, x1, offset_index + 1);
+    let location_btn = button_rect(location_row, 92.0);
+    let location_value = (
+        location_btn.0 - 16.0 - 160.0,
+        location_row.1 + 21.0,
+        location_btn.0 - 16.0,
+        location_row.1 + 43.0,
+    );
+    let (sr_minus, sr_plus) = stepper(sunrise_row, x1 - 16.0 - 104.0);
+    let (ss_minus, ss_plus) = stepper(sunset_row, x1 - 16.0 - 104.0);
+    let (lat_minus, lat_plus) = stepper(editor_row, x0 + 44.0);
+    let (lon_minus, lon_plus) = stepper(editor_row, x0 + 222.0);
+
+    // ---- Apply ----
+    let apply_row = settings_row(x0, x1, 0);
+    let apply_seg = {
+        let cy = row_middle(apply_row);
+        (x1 - 16.0 - 192.0, cy - 15.0, x1 - 16.0, cy + 15.0)
+    };
+
+    // ---- About: identity block, repo link, then one settings row ----
+    let about_icon = (x0, ROWS_TOP, x0 + 56.0, ROWS_TOP + 56.0);
+    let about_repo = (x0, ROWS_TOP + 76.0, x0 + 280.0, ROWS_TOP + 108.0);
+    let about_folder_row = settings_row(x0, x1, 2);
+    let about_folder = button_rect(about_folder_row, 104.0);
+
+    MainLayout {
+        nav,
+        general_switch: switch_rect(switch_row),
+        autostart_switch: switch_rect(autostart_row),
+        shortcut_edit,
+        shortcut_keys_x,
+        switch_now: button_rect(switch_now_row, 132.0),
+        location_btn,
+        location_value,
+        lat_minus,
+        lat_plus,
+        lon_minus,
+        lon_plus,
+        sr_minus,
+        sr_plus,
+        ss_minus,
+        ss_plus,
+        apply_seg,
+        about_icon,
+        about_repo,
+        about_folder_row,
+        about_folder,
+        lock: lock_layout(w, h, app),
     }
 }
 
@@ -1360,8 +1551,6 @@ fn paint_main() {
             let f = app.main.formats.as_ref().unwrap();
             let b = app.main.brushes.as_ref().unwrap();
             let ctx = &r.ctx;
-            let rects = theme_rects(w);
-            let hover = |t: Target| app.hover_amount(t);
 
             // ---- caption identity: icon plus wordmark ----
             if let Some(icon_bmp) = app.main.icon_bmp.as_ref() {
@@ -1418,266 +1607,662 @@ fn paint_main() {
                 caption_glyph(ctx, kind, rect, brush);
             }
 
-            // ---- page body: settings or the file-locksmith toolbox ----
-            if app.locksmith.is_some() {
-                paint_locksmith(ctx, r, f, b, app, w, app.main.size.1);
-            } else {
-            // ---- master card: Light Switch ----
-            let (ml, mt, mr, mb) = rects.master;
-            fill(ctx, rr(ml, mt, mr, mb, 12.0), &b.card);
-            stroke(ctx, rr(ml, mt, mr, mb, 12.0), &b.stroke);
-            fill(ctx, rr(ml + 22.0, mt + 18.0, ml + 58.0, mt + 46.0, 10.0), &b.card_hover);
-            text(r, "\u{E708}", &f.icon, &b.accent, ml + 27.0, mt + 20.0, 26.0, 24.0);
-            text(r, "Light Switch", &f.body, &b.text, ml + 76.0, mt + 22.0, 320.0, 24.0);
-            let enabled = app.enabled_tween.value() > 0.5;
-            text(
-                r,
-                if enabled { "开" } else { "关" },
-                &f.caption,
-                &b.text2,
-                rects.master_switch.0 - 44.0,
-                mt + 24.0,
-                36.0,
-                20.0,
-            );
-            switch(
-                ctx,
-                b,
-                rects.master_switch.0,
-                rects.master_switch.1,
-                rects.master_switch.2 - rects.master_switch.0,
-                rects.master_switch.3 - rects.master_switch.1,
-                enabled,
-            );
-
-            // ---- section label ----
-            text(r, "快捷方式", &f.caption, &b.text2, 16.0, 132.0, 200.0, 18.0);
-
-            // ---- shortcut card ----
-            let (sl, st, sr, sb) = rects.shortcut;
-            fill(ctx, rr(sl, st, sr, sb, 12.0), &b.card);
-            stroke(ctx, rr(sl, st, sr, sb, 12.0), &b.stroke);
-            fill(ctx, rr(sl + 24.0, st + 16.0, sl + 60.0, st + 52.0, 12.0), &b.card_hover);
-            text(r, "\u{E708}", &f.icon, &b.accent, sl + 29.0, st + 18.0, 26.0, 24.0);
-            text(r, "主题切换快捷方式", &f.body, &b.text, sl + 84.0, st + 16.0, 360.0, 22.0);
-            text(
-                r,
-                "在浅色模式和深色模式之间切换",
-                &f.caption,
-                &b.text2,
-                sl + 84.0,
-                st + 38.0,
-                360.0,
-                20.0,
-            );
-            let mut key_x = rects.shortcut_edit.0 - 30.0 - 44.0 - 44.0 - 48.0 - 44.0;
-            for (label, width) in [("Win", 44.0f32), ("Ctrl", 44.0), ("Shift", 48.0), ("D", 28.0)] {
-                keycap(ctx, r, f, b, key_x, st + 18.0, width, label);
-                key_x += width + 6.0;
-            }
-            icon_button(ctx, r, f, b, rects.shortcut_edit, "\u{E70F}", hover(Target::ShortcutEdit));
-
-            // ---- section label ----
-            text(r, "时间表", &f.caption, &b.text2, 16.0, 232.0, 200.0, 18.0);
-
-            // ---- schedule card ----
-            let (l, top, right, bottom) = rects.schedule;
-            fill(ctx, rr(l, top, right, bottom, 12.0), &b.card);
-            stroke(ctx, rr(l, top, right, bottom, 12.0), &b.stroke);
-
-            text(r, "位置", &f.body, &b.text, l + 20.0, top + 14.0, 240.0, 22.0);
-            text(
-                r,
-                "用于自动计算准确的日出和日落时间",
-                &f.caption,
-                &b.text2,
-                l + 20.0,
-                top + 36.0,
-                360.0,
-                20.0,
-            );
-            let (lat, lon) = theme::effective_location(&app.cfg);
-            if app.editing_location {
-                text(r, "纬度", &f.caption, &b.text2, l + 20.0, top + 66.0, 40.0, 18.0);
-                text(r, "经度", &f.caption, &b.text2, l + 260.0, top + 66.0, 40.0, 18.0);
-                number_box(
-                    ctx,
-                    r,
-                    f,
-                    b,
-                    rects.lat_minus,
-                    rects.lat_plus,
-                    &format!("{}°", lat.round() as i32),
-                    hover(Target::LatMinus),
-                    hover(Target::LatPlus),
-                );
-                number_box(
-                    ctx,
-                    r,
-                    f,
-                    b,
-                    rects.lon_minus,
-                    rects.lon_plus,
-                    &format!("{}°", lon.round() as i32),
-                    hover(Target::LonMinus),
-                    hover(Target::LonPlus),
-                );
-                button(
-                    ctx,
-                    r,
-                    f,
-                    b,
-                    rects.location_btn,
-                    "完成",
-                    false,
-                    hover(Target::LocationBtn),
-                );
-            } else {
-                text(
-                    r,
-                    &format!("{}°, {}°", lat.round() as i32, lon.round() as i32),
-                    &f.body,
-                    &b.text2,
-                    rects.location_btn.0 - 150.0,
-                    top + 16.0,
-                    140.0,
-                    22.0,
-                );
-                button(
-                    ctx,
-                    r,
-                    f,
-                    b,
-                    rects.location_btn,
-                    "设置位置",
-                    false,
-                    hover(Target::LocationBtn),
-                );
-            }
-
-            text(r, "偏移（分钟）", &f.body, &b.text, l + 20.0, top + 60.0, 240.0, 22.0);
-            text(
-                r,
-                "提前或推迟触发时间",
-                &f.caption,
-                &b.text2,
-                l + 20.0,
-                top + 82.0,
-                300.0,
-                20.0,
-            );
-            let offset_text = |value: i32| {
-                if value >= 0 {
-                    format!("+{value}")
-                } else {
-                    format!("{value}")
-                }
-            };
-            text(r, "日出", &f.caption, &b.text2, rects.sr_minus.0 - 46.0, top + 72.0, 40.0, 18.0);
-            number_box(
-                ctx,
-                r,
-                f,
-                b,
-                rects.sr_minus,
-                rects.sr_plus,
-                &offset_text(app.cfg.theme.offset_sunrise),
-                hover(Target::OffSunriseMinus),
-                hover(Target::OffSunrisePlus),
-            );
-            text(r, "日落", &f.caption, &b.text2, rects.ss_minus.0 - 46.0, top + 72.0, 40.0, 18.0);
-            number_box(
-                ctx,
-                r,
-                f,
-                b,
-                rects.ss_minus,
-                rects.ss_plus,
-                &offset_text(app.cfg.theme.offset_sunset),
-                hover(Target::OffSunsetMinus),
-                hover(Target::OffSunsetPlus),
-            );
-
-            draw_timeline(ctx, r, f, b, &app.cfg, l + 20.0, top + 118.0, right - l - 40.0);
-
-            // ---- extra card ----
-            let (el, et, er, eb) = rects.extra;
-            fill(ctx, rr(el, et, er, eb, 12.0), &b.card);
-            stroke(ctx, rr(el, et, er, eb, 12.0), &b.stroke);
-            text(r, "应用方式", &f.body, &b.text, el + 20.0, et + 22.0, 100.0, 22.0);
-            segment_animated(
-                ctx,
-                r,
-                f,
-                b,
-                rects.apply.0,
-                rects.apply.1,
-                rects.apply.2 - rects.apply.0,
-                rects.apply.3 - rects.apply.1,
-                &["仅颜色", "完整主题"],
-                app.apply_slide.value(),
-            );
-            text(
-                r,
-                "开机自启",
-                &f.body,
-                &b.text,
-                rects.autostart.0 - 92.0,
-                et + 22.0,
-                90.0,
-                22.0,
-            );
-            switch(
-                ctx,
-                b,
-                rects.autostart.0,
-                rects.autostart.1,
-                rects.autostart.2 - rects.autostart.0,
-                rects.autostart.3 - rects.autostart.1,
-                app.switch_tween.value() > 0.5,
-            );
-            button(
-                ctx,
-                r,
-                f,
-                b,
-                rects.switch_now,
-                "立即切换主题",
-                true,
-                hover(Target::SwitchNow),
-            );
-
-            // ---- status line ----
-            let status_y = eb + 14.0;
-            text(r, &app.status, &f.caption, &b.text2, 16.0, status_y, w - 32.0, 20.0);
-
-            // ---- toast ----
-            if let Some((message, started)) = app.toast.as_ref() {
-                if started.elapsed() < Duration::from_secs(9) {
-                    let pill = rr(
-                        (w - 420.0).max(16.0),
-                        status_y - 26.0,
-                        w - 16.0,
-                        status_y + 4.0,
-                        8.0,
-                    );
-                    fill_color(ctx, b, pill, rgba(0.0, 0.45, 0.36, 0.92));
-                    text(
-                        r,
-                        message,
-                        &f.caption,
-                        &b.knob,
-                        (w - 420.0).max(16.0) + 12.0,
-                        status_y - 20.0,
-                        380.0,
-                        18.0,
-                    );
+            // ---- page body: sidebar plus the selected page ----
+            let h = app.main.size.1;
+            let layout = main_layout(w, h, app);
+            paint_sidebar(ctx, r, f, b, app, &layout);
+            match app.page {
+                Page::General => paint_page_general(ctx, r, f, b, app, &layout, w),
+                Page::Schedule => paint_page_schedule(ctx, r, f, b, app, &layout, w),
+                Page::Apply => paint_page_apply(ctx, r, f, b, app, &layout, w),
+                Page::Locksmith => paint_locksmith(ctx, r, f, b, app, &layout.lock),
+                Page::About => {
+                    let icon = app.main.icon_bmp.as_ref();
+                    paint_page_about(ctx, r, f, b, app, &layout, icon);
                 }
             }
-            }
+            paint_status_and_toast(ctx, r, f, b, app, w, h);
         }
         let _ = r.end();
     });
+}
+
+// --------------------------------------------------------------- settings --
+
+/// Sidebar navigation pane: a slightly tinted layer over the Mica backdrop.
+fn paint_sidebar(
+    ctx: &ID2D1DeviceContext,
+    r: &Renderer,
+    f: &Formats,
+    b: &Brushes,
+    app: &App,
+    layout: &MainLayout,
+) {
+    let h = app.main.size.1;
+    let tone = if app.light {
+        rgba(0.0, 0.0, 0.0, 0.04)
+    } else {
+        rgba(1.0, 1.0, 1.0, 0.04)
+    };
+    fill_color(ctx, b, rr(0.0, TITLE_H, NAV_W, h, 0.0), tone);
+    fill(ctx, rr(NAV_W - 1.0, TITLE_H, NAV_W, h, 0.0), &b.stroke);
+    text(
+        r,
+        "LUMINA",
+        &f.caption,
+        &b.text2,
+        NAV_INSET + 16.0,
+        58.0,
+        140.0,
+        16.0,
+    );
+
+    for (index, page) in NAV_PAGES.iter().enumerate() {
+        let rect = layout.nav[index];
+        let selected = app.page == *page;
+        let hover = app.hover_amount(nav_target(*page));
+        let shape = rr(rect.0, rect.1, rect.2, rect.3, 12.0);
+        if selected {
+            // Accent-tinted pill, like the PowerToys navigation highlight.
+            fill_color(
+                ctx,
+                b,
+                shape,
+                rgba(b.accent_rgba.r, b.accent_rgba.g, b.accent_rgba.b, 0.16),
+            );
+        } else if hover > 0.001 {
+            hover_fill(ctx, b, shape, hover * 0.7);
+        }
+        let (icon_brush, label_brush) = if selected {
+            (&b.accent, &b.accent)
+        } else {
+            (&b.text2, &b.text)
+        };
+        text(
+            r,
+            nav_glyph(*page),
+            &f.icon,
+            icon_brush,
+            rect.0 + 16.0,
+            rect.1 + (NAV_ITEM_H - 20.0) * 0.5,
+            20.0,
+            20.0,
+        );
+        text(
+            r,
+            nav_label(*page),
+            &f.body,
+            label_brush,
+            rect.0 + 46.0,
+            rect.1 + (NAV_ITEM_H - 18.0) * 0.5,
+            (rect.2 - rect.0 - 54.0).max(60.0),
+            18.0,
+        );
+    }
+}
+
+fn paint_page_header(r: &Renderer, f: &Formats, b: &Brushes, page: Page) {
+    let (title, description) = page_heading(page);
+    text(
+        r,
+        title,
+        &f.heading,
+        &b.text,
+        NAV_W + PAGE_PAD,
+        PAGE_TITLE_Y,
+        420.0,
+        24.0,
+    );
+    text(
+        r,
+        description,
+        &f.caption,
+        &b.text2,
+        NAV_W + PAGE_PAD,
+        PAGE_DESC_Y,
+        560.0,
+        18.0,
+    );
+}
+
+/// One PowerToys-style setting row: title, caption description and a 1 DIP
+/// divider under everything but the last row. `trailing_x` is where the
+/// trailing control starts, so the text never runs underneath it.
+fn paint_settings_row(
+    ctx: &ID2D1DeviceContext,
+    r: &Renderer,
+    f: &Formats,
+    b: &Brushes,
+    row: (f32, f32, f32, f32),
+    title: &str,
+    description: &str,
+    trailing_x: f32,
+    last: bool,
+) {
+    let text_width = (trailing_x - row.0 - 24.0).max(120.0);
+    text(
+        r,
+        title,
+        &f.body,
+        &b.text,
+        row.0,
+        row.1 + 14.0,
+        text_width,
+        20.0,
+    );
+    text(
+        r,
+        description,
+        &f.caption,
+        &b.text2,
+        row.0,
+        row.1 + 36.0,
+        text_width,
+        16.0,
+    );
+    if !last {
+        fill(ctx, rr(row.0, row.3, row.2, row.3 + 1.0, 0.0), &b.stroke);
+    }
+}
+
+fn paint_page_general(
+    ctx: &ID2D1DeviceContext,
+    r: &Renderer,
+    f: &Formats,
+    b: &Brushes,
+    app: &App,
+    layout: &MainLayout,
+    w: f32,
+) {
+    let (x0, x1) = content_x(w);
+    let hover = |target: Target| app.hover_amount(target);
+    paint_page_header(r, f, b, Page::General);
+
+    // 自动切换主题
+    let row = settings_row(x0, x1, 0);
+    paint_settings_row(
+        ctx,
+        r,
+        f,
+        b,
+        row,
+        "自动切换主题",
+        "按日出/日落自动切换系统浅色/深色主题",
+        layout.general_switch.0,
+        false,
+    );
+    switch(
+        ctx,
+        b,
+        layout.general_switch.0,
+        layout.general_switch.1,
+        48.0,
+        28.0,
+        app.enabled_tween.value() > 0.5,
+    );
+
+    // 开机自启
+    let row = settings_row(x0, x1, 1);
+    paint_settings_row(
+        ctx,
+        r,
+        f,
+        b,
+        row,
+        "开机自启",
+        "登录 Windows 后自动在托盘里运行",
+        layout.autostart_switch.0,
+        false,
+    );
+    switch(
+        ctx,
+        b,
+        layout.autostart_switch.0,
+        layout.autostart_switch.1,
+        48.0,
+        28.0,
+        app.switch_tween.value() > 0.5,
+    );
+
+    // 主题快捷键
+    let row = settings_row(x0, x1, 2);
+    paint_settings_row(
+        ctx,
+        r,
+        f,
+        b,
+        row,
+        "主题快捷键",
+        "全局快捷键，立即在浅色和深色之间切换",
+        layout.shortcut_keys_x,
+        false,
+    );
+    let mut key_x = layout.shortcut_keys_x;
+    for (label, width) in [("Win", 44.0f32), ("Ctrl", 44.0), ("Shift", 48.0), ("D", 28.0)] {
+        keycap(ctx, r, f, b, key_x, row.1 + 19.0, width, label);
+        key_x += width + 6.0;
+    }
+    icon_button(
+        ctx,
+        r,
+        f,
+        b,
+        layout.shortcut_edit,
+        "\u{E70F}",
+        hover(Target::ShortcutEdit),
+    );
+
+    // 立即切换
+    let row = settings_row(x0, x1, 3);
+    paint_settings_row(
+        ctx,
+        r,
+        f,
+        b,
+        row,
+        "立即切换",
+        "手动切换会一直保持，直到下一个日程切换点",
+        layout.switch_now.0,
+        true,
+    );
+    button(
+        ctx,
+        r,
+        f,
+        b,
+        layout.switch_now,
+        "立即切换主题",
+        true,
+        hover(Target::SwitchNow),
+    );
+}
+
+fn paint_page_schedule(
+    ctx: &ID2D1DeviceContext,
+    r: &Renderer,
+    f: &Formats,
+    b: &Brushes,
+    app: &App,
+    layout: &MainLayout,
+    w: f32,
+) {
+    let (x0, x1) = content_x(w);
+    let hover = |target: Target| app.hover_amount(target);
+    paint_page_header(r, f, b, Page::Schedule);
+    let (lat, lon) = theme::effective_location(&app.cfg);
+    let offset_text = |value: i32| {
+        if value >= 0 {
+            format!("+{value}")
+        } else {
+            format!("{value}")
+        }
+    };
+
+    // 位置
+    let row = settings_row(x0, x1, 0);
+    paint_settings_row(
+        ctx,
+        r,
+        f,
+        b,
+        row,
+        "位置",
+        "用于自动计算准确的日出和日落时间",
+        layout.location_btn.0,
+        false,
+    );
+    text(
+        r,
+        &format!("{}°, {}°", lat.round() as i32, lon.round() as i32),
+        &f.value,
+        &b.text2,
+        layout.location_value.0,
+        layout.location_value.1,
+        layout.location_value.2 - layout.location_value.0,
+        22.0,
+    );
+    button(
+        ctx,
+        r,
+        f,
+        b,
+        layout.location_btn,
+        if app.editing_location { "完成" } else { "设置位置" },
+        false,
+        hover(Target::LocationBtn),
+    );
+
+    let mut index = 1usize;
+    // 纬度 / 经度 inline steppers, opened by 设置位置.
+    if app.editing_location {
+        let row = settings_row(x0, x1, index);
+        text(
+            r,
+            "纬度",
+            &f.caption,
+            &b.text2,
+            row.0,
+            row.1 + 23.0,
+            40.0,
+            16.0,
+        );
+        number_box(
+            ctx,
+            r,
+            f,
+            b,
+            layout.lat_minus,
+            layout.lat_plus,
+            &format!("{}°", lat.round() as i32),
+            hover(Target::LatMinus),
+            hover(Target::LatPlus),
+        );
+        text(
+            r,
+            "经度",
+            &f.caption,
+            &b.text2,
+            row.0 + 178.0,
+            row.1 + 23.0,
+            40.0,
+            16.0,
+        );
+        number_box(
+            ctx,
+            r,
+            f,
+            b,
+            layout.lon_minus,
+            layout.lon_plus,
+            &format!("{}°", lon.round() as i32),
+            hover(Target::LonMinus),
+            hover(Target::LonPlus),
+        );
+        fill(ctx, rr(row.0, row.3, row.2, row.3 + 1.0, 0.0), &b.stroke);
+        index += 1;
+    }
+
+    // 日出偏移
+    let row = settings_row(x0, x1, index);
+    paint_settings_row(
+        ctx,
+        r,
+        f,
+        b,
+        row,
+        "日出偏移",
+        "在计算出的日出时间上提前或推迟",
+        layout.sr_minus.0,
+        false,
+    );
+    number_box(
+        ctx,
+        r,
+        f,
+        b,
+        layout.sr_minus,
+        layout.sr_plus,
+        &offset_text(app.cfg.theme.offset_sunrise),
+        hover(Target::OffSunriseMinus),
+        hover(Target::OffSunrisePlus),
+    );
+    index += 1;
+
+    // 日落偏移
+    let row = settings_row(x0, x1, index);
+    paint_settings_row(
+        ctx,
+        r,
+        f,
+        b,
+        row,
+        "日落偏移",
+        "在计算出的日落时间上提前或推迟",
+        layout.ss_minus.0,
+        false,
+    );
+    number_box(
+        ctx,
+        r,
+        f,
+        b,
+        layout.ss_minus,
+        layout.ss_plus,
+        &offset_text(app.cfg.theme.offset_sunset),
+        hover(Target::OffSunsetMinus),
+        hover(Target::OffSunsetPlus),
+    );
+
+    // 今日时间表: full-width block on the Mica surface, no card.
+    let top = row.3 + 8.0;
+    text(
+        r,
+        "今日时间表",
+        &f.caption,
+        &b.text2,
+        x0,
+        top + 6.0,
+        220.0,
+        16.0,
+    );
+    draw_timeline(ctx, r, f, b, &app.cfg, x0, top + 34.0, x1 - x0);
+}
+
+fn paint_page_apply(
+    ctx: &ID2D1DeviceContext,
+    r: &Renderer,
+    f: &Formats,
+    b: &Brushes,
+    app: &App,
+    layout: &MainLayout,
+    w: f32,
+) {
+    let (x0, x1) = content_x(w);
+    paint_page_header(r, f, b, Page::Apply);
+    let row = settings_row(x0, x1, 0);
+    paint_settings_row(
+        ctx,
+        r,
+        f,
+        b,
+        row,
+        "应用方式",
+        "仅颜色只切换浅色/深色模式；完整主题会应用整套主题文件",
+        layout.apply_seg.0,
+        true,
+    );
+    segment_animated(
+        ctx,
+        r,
+        f,
+        b,
+        layout.apply_seg.0,
+        layout.apply_seg.1,
+        192.0,
+        30.0,
+        &["仅颜色", "完整主题"],
+        app.apply_slide.value(),
+    );
+}
+
+fn paint_page_about(
+    ctx: &ID2D1DeviceContext,
+    r: &Renderer,
+    f: &Formats,
+    b: &Brushes,
+    app: &App,
+    layout: &MainLayout,
+    icon: Option<&ID2D1Bitmap>,
+) {
+    let hover = |target: Target| app.hover_amount(target);
+    paint_page_header(r, f, b, Page::About);
+
+    let icon_rect = layout.about_icon;
+    match icon {
+        Some(bitmap) => {
+            let dst = D2D_RECT_F {
+                left: icon_rect.0,
+                top: icon_rect.1,
+                right: icon_rect.2,
+                bottom: icon_rect.3,
+            };
+            unsafe {
+                ctx.DrawBitmap(
+                    bitmap,
+                    Some(&dst),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+        }
+        None => {
+            fill_color(
+                ctx,
+                b,
+                rr(icon_rect.0, icon_rect.1, icon_rect.2, icon_rect.3, 12.0),
+                rgba(0.0, 0.0, 0.0, 0.05),
+            );
+            text(
+                r,
+                "\u{E708}",
+                &f.icon,
+                &b.accent,
+                icon_rect.0 + 16.0,
+                icon_rect.1 + 16.0,
+                24.0,
+                24.0,
+            );
+        }
+    }
+    let text_x = icon_rect.2 + 18.0;
+    text(
+        r,
+        "Lumina",
+        &f.heading,
+        &b.text,
+        text_x,
+        icon_rect.1 + 1.0,
+        320.0,
+        24.0,
+    );
+    text(
+        r,
+        &format!("版本 {}", env!("CARGO_PKG_VERSION")),
+        &f.caption,
+        &b.text2,
+        text_x,
+        icon_rect.1 + 28.0,
+        320.0,
+        16.0,
+    );
+    text(
+        r,
+        "按日出/日落自动切换浅色/深色主题，并附带显示器亮度、音频输出与文件占用工具。",
+        &f.caption,
+        &b.text2,
+        text_x,
+        icon_rect.1 + 46.0,
+        560.0,
+        16.0,
+    );
+
+    // GitHub 项目链接，做成可点击的文字按钮。
+    let link = layout.about_repo;
+    let link_hover = hover(Target::AboutRepo);
+    if link_hover > 0.001 {
+        hover_fill(
+            ctx,
+            b,
+            rr(link.0 - 6.0, link.1, link.2 + 6.0, link.3, 8.0),
+            link_hover * 0.7,
+        );
+    }
+    text(
+        r,
+        "\u{E71B}",
+        &f.icon,
+        &b.accent,
+        link.0,
+        link.1 + 5.0,
+        20.0,
+        20.0,
+    );
+    text(
+        r,
+        "GitHub · RaPluma/lumina",
+        &f.body,
+        &b.accent,
+        link.0 + 26.0,
+        link.1 + 4.0,
+        link.2 - link.0 - 26.0,
+        20.0,
+    );
+
+    let row = layout.about_folder_row;
+    paint_settings_row(
+        ctx,
+        r,
+        f,
+        b,
+        row,
+        "配置文件所在文件夹",
+        "lumina.json 与 lumina.log 就放在程序目录",
+        layout.about_folder.0,
+        true,
+    );
+    button(
+        ctx,
+        r,
+        f,
+        b,
+        layout.about_folder,
+        "打开文件夹",
+        false,
+        hover(Target::AboutFolder),
+    );
+}
+
+/// Caption-sized status line pinned to the bottom of the content area, plus the
+/// transient toast pill above it.
+fn paint_status_and_toast(
+    ctx: &ID2D1DeviceContext,
+    r: &Renderer,
+    f: &Formats,
+    b: &Brushes,
+    app: &App,
+    w: f32,
+    h: f32,
+) {
+    let (x0, x1) = content_x(w);
+    text(
+        r,
+        &app.status,
+        &f.caption,
+        &b.text2,
+        x0,
+        h - 30.0,
+        (x1 - x0).max(120.0),
+        18.0,
+    );
+    if let Some((message, started)) = app.toast.as_ref() {
+        if started.elapsed() < Duration::from_secs(9) {
+            let left = (x1 - 420.0).max(x0);
+            let pill = rr(left, h - 68.0, x1, h - 38.0, 8.0);
+            fill_color(ctx, b, pill, rgba(0.0, 0.45, 0.36, 0.92));
+            text(
+                r,
+                message,
+                &f.caption,
+                &b.knob,
+                left + 12.0,
+                h - 62.0,
+                396.0,
+                18.0,
+            );
+        }
+    }
 }
 
 fn paint_flyout() {
@@ -1903,11 +2488,11 @@ fn paint_flyout() {
 
 // ------------------------------------------------------------- locksmith --
 
-/// Geometry of the file-locksmith page, in DIP.
+/// Geometry of the file-locksmith page, in DIP. The page lives inside the
+/// settings content pane (right of the sidebar), not in the whole window.
 struct LockLayout {
     choose_file: (f32, f32, f32, f32),
     choose_folder: (f32, f32, f32, f32),
-    back: (f32, f32, f32, f32),
     refresh: (f32, f32, f32, f32),
     path: (f32, f32, f32, f32),
     path_text_y: f32,
@@ -1917,22 +2502,27 @@ struct LockLayout {
     list_bottom: f32,
     hint_y: f32,
     row_heights: Vec<f32>,
+    /// Content pane left/right edges shared with the settings rows.
+    x0: f32,
+    x1: f32,
 }
 
 fn lock_layout(w: f32, h: f32, app: &App) -> LockLayout {
-    let top = 50.0;
-    let back = (w - LOCK_PAD - 84.0, top, w - LOCK_PAD, top + LOCK_BUTTON_H);
-    let choose_folder = (back.0 - 8.0 - 96.0, top, back.0 - 8.0, top + LOCK_BUTTON_H);
+    let (x0, x1) = content_x(w);
+    // Header row: title/description on the left, the two pickers on the right.
+    let choose_folder = (x1 - 96.0, PAGE_TITLE_Y, x1, PAGE_TITLE_Y + LOCK_BUTTON_H);
     let choose_file = (
         choose_folder.0 - 8.0 - 84.0,
-        top,
+        PAGE_TITLE_Y,
         choose_folder.0 - 8.0,
-        top + LOCK_BUTTON_H,
+        PAGE_TITLE_Y + LOCK_BUTTON_H,
     );
-    let refresh = (w - LOCK_PAD - 26.0, 186.0, w - LOCK_PAD, 212.0);
-    let list_top = 218.0;
-    let list_bottom = (h - 44.0).max(list_top + LOCK_ROW);
-    let hint_y = list_bottom + 10.0;
+    let section_y = 224.0;
+    let refresh = (x1 - 26.0, section_y - 4.0, x1, section_y + 22.0);
+    let list_top = 252.0;
+    // Leave room for the bottom hint and the pinned status line.
+    let list_bottom = (h - 72.0).max(list_top + LOCK_ROW);
+    let hint_y = (h - 60.0).max(list_bottom + 2.0);
 
     let mut row_heights = Vec::new();
     if let Some(scan) = app.locksmith.as_ref() {
@@ -1950,24 +2540,24 @@ fn lock_layout(w: f32, h: f32, app: &App) -> LockLayout {
     LockLayout {
         choose_file,
         choose_folder,
-        back,
         refresh,
-        path: (LOCK_PAD, 100.0, w - LOCK_PAD, 164.0),
-        path_text_y: 132.0,
-        message_y: 168.0,
-        section_y: 190.0,
+        path: (x0, 140.0, x1, 196.0),
+        path_text_y: 170.0,
+        message_y: 201.0,
+        section_y,
         list_top,
         list_bottom,
         hint_y,
         row_heights,
+        x0,
+        x1,
     }
 }
 
 /// Right-hand controls of one holder row: (`结束后重启` checkbox, `结束任务`
 /// button). All rows share the same x positions.
-fn lock_row_actions(w: f32, row_y: f32) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
-    let right = w - 28.0;
-    let end = (right - 84.0, row_y + 11.0, right, row_y + 41.0);
+fn lock_row_actions(right: f32, row_y: f32) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+    let end = (right - 12.0 - 84.0, row_y + 11.0, right - 12.0, row_y + 41.0);
     let label_x2 = end.0 - 10.0;
     let label_x1 = label_x2 - 64.0;
     let check = (label_x1 - 19.0, row_y + 19.0, label_x1 - 5.0, row_y + 33.0);
@@ -1981,16 +2571,12 @@ fn lock_max_scroll(app: &App) -> f32 {
     (content - viewport).max(0.0)
 }
 
-fn lock_hit(app: &App, w: f32, h: f32, x: f32, y: f32) -> Target {
-    let layout = lock_layout(w, h, app);
+fn lock_hit(layout: &LockLayout, app: &App, x: f32, y: f32) -> Target {
     if inside(layout.choose_file, x, y) {
         return Target::LockChooseFile;
     }
     if inside(layout.choose_folder, x, y) {
         return Target::LockChooseFolder;
-    }
-    if inside(layout.back, x, y) {
-        return Target::LockBack;
     }
     if inside(layout.refresh, x, y) {
         return Target::LockRefresh;
@@ -2001,8 +2587,14 @@ fn lock_hit(app: &App, w: f32, h: f32, x: f32, y: f32) -> Target {
     let mut row_y = layout.list_top - app.lock_scroll;
     for (index, _) in scan.holders.iter().enumerate() {
         let block_h = layout.row_heights.get(index).copied().unwrap_or(LOCK_ROW);
-        if y >= row_y && y < row_y + block_h && y >= layout.list_top && y < layout.list_bottom {
-            let (check, end) = lock_row_actions(w, row_y);
+        if y >= row_y
+            && y < row_y + block_h
+            && y >= layout.list_top
+            && y < layout.list_bottom
+            && x >= layout.x0
+            && x <= layout.x1
+        {
+            let (check, end) = lock_row_actions(layout.x1, row_y);
             // The checkbox owns its label too, so the whole control is one hit
             // target instead of a 14 DIP square.
             let restart_hit = (check.0 - 4.0, check.1 - 4.0, end.0 - 10.0, check.3 + 4.0);
@@ -2077,13 +2669,13 @@ fn paint_lock_row(
     holder: &locksmith::Holder,
     index: usize,
     row_y: f32,
-    w: f32,
+    layout: &LockLayout,
     block_h: f32,
 ) {
     let expanded = app.lock_expanded.get(index).copied().unwrap_or(false);
-    let row_right = w - 28.0;
+    let (x0, x1) = (layout.x0, layout.x1);
 
-    let card = rr(LOCK_PAD, row_y + 3.0, row_right, row_y + block_h - 3.0, 8.0);
+    let card = rr(x0, row_y + 3.0, x1, row_y + block_h - 3.0, 8.0);
     fill(ctx, card, &b.card);
     let row_hover = app.hover_amount(Target::LockRow(index));
     if row_hover > 0.001 {
@@ -2096,14 +2688,14 @@ fn paint_lock_row(
         if expanded { "\u{E70D}" } else { "\u{E76C}" },
         &f.icon,
         &b.text2,
-        26.0,
+        x0 + 10.0,
         row_y + 18.0,
         16.0,
         18.0,
     );
 
     // Process icon placeholder: tinted rounded square with the initial.
-    let icon = (48.0, row_y + 12.0, 76.0, row_y + 40.0);
+    let icon = (x0 + 32.0, row_y + 12.0, x0 + 60.0, row_y + 40.0);
     fill_color(
         ctx,
         b,
@@ -2127,8 +2719,8 @@ fn paint_lock_row(
         20.0,
     );
 
-    let (check, end) = lock_row_actions(w, row_y);
-    let name_x = 88.0;
+    let (check, end) = lock_row_actions(x1, row_y);
+    let name_x = x0 + 72.0;
     let name_w = (check.0 - 12.0 - name_x).max(60.0);
     let name = ellipsize(r, &holder.name, &f.body, name_w);
     text(r, &name, &f.body, &b.text, name_x, row_y + 8.0, name_w, 20.0);
@@ -2219,8 +2811,8 @@ fn paint_lock_row(
 
     // Expanded handle paths sit under the row body.
     if expanded {
-        let handle_x = 88.0;
-        let handle_w = (row_right - 12.0 - handle_x).max(80.0);
+        let handle_x = x0 + 72.0;
+        let handle_w = (x1 - 12.0 - handle_x).max(80.0);
         for (offset, handle) in holder.handles.iter().enumerate() {
             let line = format!("· {}：{}", handle.kind, handle.path);
             let shown = ellipsize(r, &line, &f.caption, handle_w);
@@ -2244,24 +2836,31 @@ fn paint_locksmith(
     f: &Formats,
     b: &Brushes,
     app: &App,
-    w: f32,
-    h: f32,
+    layout: &LockLayout,
 ) {
-    let Some(scan) = app.locksmith.as_ref() else {
-        return;
+    // Entering the page always creates a scan, but stay defensive so a first
+    // frame can never panic.
+    let empty;
+    let scan = match app.locksmith.as_ref() {
+        Some(scan) => scan,
+        None => {
+            empty = locksmith::Scan::default();
+            &empty
+        }
     };
-    let layout = lock_layout(w, h, app);
     let hover = |target: Target| app.hover_amount(target);
+    let (x0, x1) = (layout.x0, layout.x1);
+    let (title, description) = page_heading(Page::Locksmith);
 
-    text(r, "文件占用", &f.heading, &b.text, LOCK_PAD, 54.0, 300.0, 22.0);
+    text(r, title, &f.heading, &b.text, x0, PAGE_TITLE_Y, 300.0, 22.0);
     text(
         r,
-        "查看哪个进程正在使用文件或文件夹",
+        description,
         &f.caption,
         &b.text2,
-        LOCK_PAD,
-        78.0,
-        460.0,
+        x0,
+        PAGE_DESC_Y,
+        (layout.choose_file.0 - x0 - 16.0).max(120.0),
         18.0,
     );
     button(
@@ -2284,7 +2883,6 @@ fn paint_locksmith(
         false,
         hover(Target::LockChooseFolder),
     );
-    button(ctx, r, f, b, layout.back, "返回设置", false, hover(Target::LockBack));
 
     // Path card.
     let (pl, pt, pr, pb) = layout.path;
@@ -2325,9 +2923,9 @@ fn paint_locksmith(
             &app.lock_message,
             &f.caption,
             &b.text2,
-            LOCK_PAD,
+            x0,
             layout.message_y,
-            (w - LOCK_PAD * 2.0).max(80.0),
+            (x1 - x0).max(80.0),
             16.0,
         );
     }
@@ -2338,7 +2936,7 @@ fn paint_locksmith(
         "占用进程",
         &f.body,
         &b.text,
-        LOCK_PAD,
+        x0,
         layout.section_y,
         200.0,
         18.0,
@@ -2377,9 +2975,9 @@ fn paint_locksmith(
     let content: f32 = layout.row_heights.iter().sum();
     let max_scroll = (content - viewport).max(0.0);
     let clip = D2D_RECT_F {
-        left: 0.0,
+        left: x0,
         top: layout.list_top,
-        right: w,
+        right: x1,
         bottom: layout.list_bottom,
     };
     unsafe {
@@ -2399,9 +2997,9 @@ fn paint_locksmith(
             &empty,
             &f.center,
             &b.text2,
-            LOCK_PAD,
+            x0,
             layout.list_top + (viewport - 20.0) * 0.5,
-            (w - LOCK_PAD * 2.0).max(80.0),
+            (x1 - x0).max(80.0),
             20.0,
         );
     }
@@ -2410,7 +3008,7 @@ fn paint_locksmith(
     for (index, holder) in scan.holders.iter().enumerate() {
         let block_h = layout.row_heights.get(index).copied().unwrap_or(LOCK_ROW);
         if row_y + block_h > layout.list_top && row_y < layout.list_bottom {
-            paint_lock_row(ctx, r, f, b, app, holder, index, row_y, w, block_h);
+            paint_lock_row(ctx, r, f, b, app, holder, index, row_y, layout, block_h);
         }
         row_y += block_h;
     }
@@ -2419,10 +3017,10 @@ fn paint_locksmith(
         let _ = ctx.PopAxisAlignedClip();
     }
 
-    // Thin scrollbar while the list overflows.
+    // Thin scrollbar while the list overflows, in the right page padding.
     if max_scroll > 0.0 {
-        let track_x1 = w - LOCK_PAD - 3.0;
-        let track_x2 = w - LOCK_PAD;
+        let track_x1 = x1 + 2.0;
+        let track_x2 = x1 + 6.0;
         fill(
             ctx,
             rr(track_x1, layout.list_top, track_x2, layout.list_bottom, 1.5),
@@ -2445,37 +3043,27 @@ fn paint_locksmith(
         );
     }
 
-    // Bottom hint.
+    // Bottom hint, just above the pinned status line.
     text(
         r,
         "提示：结束任务只应在确认对方没有未保存内容时使用。",
         &f.caption,
         &b.text2,
-        LOCK_PAD,
+        x0,
         layout.hint_y,
-        (w - LOCK_PAD * 2.0).max(80.0),
+        (x1 - x0).max(80.0),
         18.0,
     );
 }
 
+
+
+
 enum LockAction {
     ChooseFile,
     ChooseFolder,
-    Back,
     Refresh,
     EndTask(usize),
-}
-
-fn back_to_settings() {
-    APP.with(|slot| {
-        let Ok(mut guard) = slot.try_borrow_mut() else { return };
-        let Some(app) = guard.as_mut() else { return };
-        app.locksmith = None;
-        app.lock_message.clear();
-        unsafe {
-            let _ = InvalidateRect(Some(app.main.hwnd), None, false);
-        }
-    });
 }
 
 /// Enter the page, paint one frame, then run the scan. Returns the target that
@@ -2488,6 +3076,7 @@ fn open_locksmith(target: Option<String>) {
             app.lock_target = path;
             app.lock_scroll = 0.0;
         }
+        app.page = Page::Locksmith;
         app.locksmith = Some(locksmith::Scan::default());
         app.lock_expanded.clear();
         app.lock_restart.clear();
@@ -2685,10 +3274,51 @@ fn run_lock_action(action: LockAction) {
     match action {
         LockAction::ChooseFile => pick_lock_target(false),
         LockAction::ChooseFolder => pick_lock_target(true),
-        LockAction::Back => back_to_settings(),
         LockAction::Refresh => refresh_locksmith(),
         LockAction::EndTask(index) => end_lock_task(index),
     }
+}
+
+/// Open a URL or folder with the shell (`ShellExecuteW`); failures are logged
+/// instead of raising a dialog, and never block the paint thread.
+fn shell_open(target: &str) {
+    let operation = wide("open");
+    let file = wide(target);
+    let result = unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            windows::core::PCWSTR(operation.as_ptr()),
+            windows::core::PCWSTR(file.as_ptr()),
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecuteW returns a value > 32 on success (HINSTANCE is an int cast).
+    if result.0 as isize <= 32 {
+        log(&format!(
+            "ShellExecuteW failed for {target}: code {}",
+            result.0 as isize
+        ));
+    }
+}
+
+fn open_project_repo() {
+    shell_open("https://github.com/RaPluma/lumina");
+    log("about: opened the GitHub repository");
+}
+
+/// Open the folder that holds the executable (and therefore lumina.json).
+fn open_config_folder() {
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
+    else {
+        log("about: cannot resolve the executable directory");
+        return;
+    };
+    shell_open(&dir.display().to_string());
+    log(&format!("about: opened {}", dir.display()));
 }
 
 /// Wheel scrolling for the locksmith list (`WM_MOUSEWHEEL` on the main window).
@@ -2701,7 +3331,7 @@ fn main_wheel(wparam: WPARAM) {
     APP.with(|slot| {
         let Ok(mut guard) = slot.try_borrow_mut() else { return };
         let Some(app) = guard.as_mut() else { return };
-        if app.locksmith.is_none() {
+        if app.page != Page::Locksmith || app.locksmith.is_none() {
             return;
         }
         let max_scroll = lock_max_scroll(app);
@@ -3646,7 +4276,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     win.formats = None;
                     win.brushes = None;
                     // A shorter window means less list viewport.
-                    if !is_flyout && app.locksmith.is_some() {
+                    if !is_flyout && app.page == Page::Locksmith {
                         let max_scroll = lock_max_scroll(app);
                         app.lock_scroll = app.lock_scroll.clamp(0.0, max_scroll);
                     }
@@ -3754,6 +4384,8 @@ fn open_settings() {
     APP.with(|slot| {
         if let Ok(mut g) = slot.try_borrow_mut() {
             if let Some(app) = g.as_mut() {
+                // WM_TRAY_SETTINGS always lands on the General page.
+                app.page = Page::General;
                 unsafe {
                     let _ = ShowWindow(app.main.hwnd, SW_SHOW);
                     let _ = SetForegroundWindow(app.main.hwnd);
@@ -3782,56 +4414,83 @@ fn quit() {
 
 fn hit_main(app: &App, x: f32, y: f32) -> Target {
     let w = app.main.size.0;
+    let h = app.main.size.1;
     if y <= TITLE_H {
         // Caption buttons belong to the system frame.
         return Target::None;
     }
-    if app.locksmith.is_some() {
-        return lock_hit(app, w, app.main.size.1, x, y);
+    let layout = main_layout(w, h, app);
+    // Sidebar navigation is live on every page.
+    for (index, page) in NAV_PAGES.iter().enumerate() {
+        if inside(layout.nav[index], x, y) {
+            return nav_target(*page);
+        }
     }
-    let r = theme_rects(w);
-    if inside(r.master_switch, x, y) {
-        return Target::EnabledToggle;
+    if x < NAV_W {
+        return Target::None;
     }
-    if inside(r.shortcut_edit, x, y) {
-        return Target::ShortcutEdit;
-    }
-    if inside(r.apply, x, y) {
-        let half = (r.apply.2 - r.apply.0) / 2.0;
-        return Target::ApplySeg(if x < r.apply.0 + half { 0 } else { 1 });
-    }
-    if inside(r.autostart, x, y) {
-        return Target::AutoStart;
-    }
-    if inside(r.switch_now, x, y) {
-        return Target::SwitchNow;
-    }
-    if inside(r.location_btn, x, y) {
-        return Target::LocationBtn;
-    }
-    if inside(r.lat_minus, x, y) {
-        return Target::LatMinus;
-    }
-    if inside(r.lat_plus, x, y) {
-        return Target::LatPlus;
-    }
-    if inside(r.lon_minus, x, y) {
-        return Target::LonMinus;
-    }
-    if inside(r.lon_plus, x, y) {
-        return Target::LonPlus;
-    }
-    if inside(r.sr_minus, x, y) {
-        return Target::OffSunriseMinus;
-    }
-    if inside(r.sr_plus, x, y) {
-        return Target::OffSunrisePlus;
-    }
-    if inside(r.ss_minus, x, y) {
-        return Target::OffSunsetMinus;
-    }
-    if inside(r.ss_plus, x, y) {
-        return Target::OffSunsetPlus;
+    match app.page {
+        Page::General => {
+            if inside(layout.general_switch, x, y) {
+                return Target::EnabledToggle;
+            }
+            if inside(layout.autostart_switch, x, y) {
+                return Target::AutoStart;
+            }
+            if inside(layout.shortcut_edit, x, y) {
+                return Target::ShortcutEdit;
+            }
+            if inside(layout.switch_now, x, y) {
+                return Target::SwitchNow;
+            }
+        }
+        Page::Schedule => {
+            if inside(layout.location_btn, x, y) {
+                return Target::LocationBtn;
+            }
+            // The lat/lon nudge boxes only exist while the editor is open.
+            if app.editing_location {
+                if inside(layout.lat_minus, x, y) {
+                    return Target::LatMinus;
+                }
+                if inside(layout.lat_plus, x, y) {
+                    return Target::LatPlus;
+                }
+                if inside(layout.lon_minus, x, y) {
+                    return Target::LonMinus;
+                }
+                if inside(layout.lon_plus, x, y) {
+                    return Target::LonPlus;
+                }
+            }
+            if inside(layout.sr_minus, x, y) {
+                return Target::OffSunriseMinus;
+            }
+            if inside(layout.sr_plus, x, y) {
+                return Target::OffSunrisePlus;
+            }
+            if inside(layout.ss_minus, x, y) {
+                return Target::OffSunsetMinus;
+            }
+            if inside(layout.ss_plus, x, y) {
+                return Target::OffSunsetPlus;
+            }
+        }
+        Page::Apply => {
+            if inside(layout.apply_seg, x, y) {
+                let half = (layout.apply_seg.2 - layout.apply_seg.0) / 2.0;
+                return Target::ApplySeg(if x < layout.apply_seg.0 + half { 0 } else { 1 });
+            }
+        }
+        Page::Locksmith => return lock_hit(&layout.lock, app, x, y),
+        Page::About => {
+            if inside(layout.about_repo, x, y) {
+                return Target::AboutRepo;
+            }
+            if inside(layout.about_folder, x, y) {
+                return Target::AboutFolder;
+            }
+        }
     }
     Target::None
 }
@@ -3856,34 +4515,38 @@ fn main_move(x: f32, y: f32) {
 fn main_down(x: f32, y: f32) {
     let mut switch_now = false;
     let mut slide_changed = false;
-    let mut max_clicked = false;
-    let mut min_clicked = false;
     let mut autostart = None;
     let mut lock_action: Option<LockAction> = None;
+    let mut open_repo = false;
+    let mut open_folder = false;
+    let mut scan_locksmith = false;
+    let mut navigated = false;
     APP.with(|slot| {
         let Ok(mut g) = slot.try_borrow_mut() else { return };
         let Some(app) = g.as_mut() else { return };
         let dpi = app.main.dpi;
         let target = hit_main(app, x / dpi, y / dpi);
-        if app.locksmith.is_some() {
+        // Sidebar navigation is live on every page; switching pages does not
+        // touch any persisted setting.
+        if let Some(page) = nav_page_of(target) {
+            app.page = page;
+            // The first visit to 文件占用 scans the current path in.
+            if page == Page::Locksmith && app.locksmith.is_none() {
+                scan_locksmith = true;
+            }
+            navigated = true;
+            return;
+        }
+        if app.page == Page::Locksmith {
             match target {
                 Target::LockChooseFile => lock_action = Some(LockAction::ChooseFile),
                 Target::LockChooseFolder => lock_action = Some(LockAction::ChooseFolder),
-                Target::LockBack => lock_action = Some(LockAction::Back),
                 Target::LockRefresh => lock_action = Some(LockAction::Refresh),
                 Target::LockEndTask(index) => lock_action = Some(LockAction::EndTask(index)),
                 Target::LockRestart(index) => toggle_lock_restart(app, index),
                 Target::LockRow(index) => toggle_lock_row(app, index),
                 _ => {}
             }
-            return;
-        }
-        // Lat/lon nudge boxes only exist while the location editor is open.
-        if matches!(
-            target,
-            Target::LatMinus | Target::LatPlus | Target::LonMinus | Target::LonPlus
-        ) && !app.editing_location
-        {
             return;
         }
         match target {
@@ -3953,13 +4616,29 @@ fn main_down(x: f32, y: f32) {
                 slide_changed = true;
             }
             Target::SwitchNow => switch_now = true,
+            Target::AboutRepo => open_repo = true,
+            Target::AboutFolder => open_folder = true,
             _ => return,
         }
         app.status = theme::status_line(&app.cfg);
     });
+    if scan_locksmith {
+        open_locksmith(None);
+        return;
+    }
+    if navigated {
+        // A page switch is pure navigation: nothing to persist or apply.
+        return;
+    }
     if let Some(action) = lock_action {
         run_lock_action(action);
         return;
+    }
+    if open_repo {
+        open_project_repo();
+    }
+    if open_folder {
+        open_config_folder();
     }
     if slide_changed || switch_now {
         ensure_anim();

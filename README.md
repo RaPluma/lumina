@@ -30,6 +30,7 @@ Windows 11 托盘小工具：自动切换浅色/深色主题（PowerToys *Light 
 - 已知限制：既没有打开文件夹内文件、也没有把它作为工作目录的纯目录句柄（例如某些文件管理器正在浏览该目录）不会被列出
 
 ### 界面
+- 主界面采用 PowerToys Settings 风格布局：左侧导航（Light Switch / 日程 / 应用方式 / 文件占用 / 关于）+ 右侧逐条设置行（标题、说明、右侧控件与分隔线）
 - Mica Alt 系统背景（`DWMSBT_TABBEDWINDOW`），手工绘制的浅色/深色配色
 - 自绘控件：开关、滑块、分段选择器、数字步进框、快捷键键帽
 - Pulse 风格动效：使用系统合成时钟驱动的帧泵（`DCompositionWaitForCompositorClock`），动画曲线集中定义在 `src/motion.rs`
@@ -82,13 +83,13 @@ src/
 
 ## 截图
 
-| 主窗口 | 小窗 |
+| 主窗口（Light Switch） | 小窗 |
 |---|---|
 | ![主窗口](docs/main.png) | ![小窗](docs/flyout.png) |
 
-| 文件占用 |
-|---|
-| ![文件占用](docs/locksmith.png) |
+| 日程 | 文件占用 |
+|---|---|
+| ![日程](docs/schedule.png) | ![文件占用](docs/locksmith.png) |
 
 展开占用进程：
 
