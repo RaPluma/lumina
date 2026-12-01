@@ -11,6 +11,7 @@
 mod audio;
 mod config;
 mod icon;
+mod locksmith;
 mod motion;
 mod pump;
 mod display;
@@ -33,6 +34,9 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Layer, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE,
     D2D1_LAYER_PARAMETERS1,
 };
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteTextFormat, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -41,10 +45,19 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
     UpdateWindow, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::System::Registry::{RegDeleteValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetKeyValueW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RRF_RT_REG_SZ,
+};
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, IShellItem, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -88,6 +101,19 @@ const WM_TRAY_SETTINGS: u32 = WM_APP + 2;
 const WM_FLYOUT_HIDE_COMMIT: u32 = WM_APP + 68;
 const WM_TRAY_QUIT: u32 = WM_APP + 3;
 const WM_TRAY_SWITCH: u32 = WM_APP + 4;
+/// Tray menu: open the "who is using this file" page.
+const WM_TRAY_LOCKSMITH: u32 = WM_APP + 6;
+/// `COPYDATASTRUCT.dwData` discriminator for a locksmith path forwarded from a
+/// second process (`lumina.exe --locksmith <path>` while another instance runs).
+const COPYDATA_LOCKSMITH: usize = 1;
+
+// File-locksmith page geometry, all in DIP.
+const LOCK_PAD: f32 = 16.0;
+const LOCK_ROW: f32 = 52.0;
+const LOCK_HANDLE_ROW: f32 = 22.0;
+const LOCK_BUTTON_H: f32 = 32.0;
+/// DIP per wheel notch; roughly one 52 DIP row plus padding.
+const LOCK_WHEEL_STEP: f32 = 56.0;
 
 const TIMER_ID: usize = 1;
 /// Same slot Pulse uses (`app_messages.h`): one display frame of motion.
@@ -100,6 +126,19 @@ const HOTKEY_ID: i32 = 1;
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static FLYOUT_HWND: AtomicIsize = AtomicIsize::new(0);
 static KEEP_FLYOUT: AtomicIsize = AtomicIsize::new(0);
+
+/// A `WM_COPYDATA` locksmith path that arrived before `App` existed (the window
+/// is created a moment before the app state is installed).
+static PENDING_LOCK_PATH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Mirrors `COPYDATASTRUCT`; the windows crate only exposes it with the
+/// `Win32_System_DataExchange` feature, and one struct is not worth a feature.
+#[repr(C)]
+struct CopyData {
+    dw_data: usize,
+    cb_data: u32,
+    lp_data: *mut core::ffi::c_void,
+}
 
 
 // --------------------------------------------------------------- background --
@@ -280,6 +319,14 @@ enum Target {
     CloseBtn,
     MinBtn,
     MaxBtn,
+    // ---- file-locksmith page ----
+    LockChooseFile,
+    LockChooseFolder,
+    LockRefresh,
+    LockBack,
+    LockEndTask(usize),
+    LockRestart(usize),
+    LockRow(usize),
 
 }
 
@@ -323,6 +370,14 @@ struct App {
     flyout_anim: f32,
     flyout_base: (i32, i32, i32, i32),
     light: bool,
+    /// `None` = settings page; `Some` = the file-locksmith page, whose rows are
+    /// whatever the last `find_holders` scan reported.
+    locksmith: Option<locksmith::Scan>,
+    lock_target: String,
+    lock_expanded: Vec<bool>,
+    lock_restart: Vec<bool>,
+    lock_scroll: f32,
+    lock_message: String,
     _tray: TrayIcon,
 }
 
@@ -369,7 +424,7 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
-fn log(msg: &str) {
+pub(crate) fn log(msg: &str) {
     use std::io::Write;
     let path = std::env::current_exe()
         .ok()
@@ -389,9 +444,40 @@ fn launch_wants_flyout() -> bool {
     std::env::args().any(|a| a == "--flyout")
 }
 
+/// Path requested with `--locksmith <path>` (an empty string when the flag is
+/// present without a value, which opens the page with no selection).
+fn launch_locksmith_path() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let index = args.iter().position(|a| a == "--locksmith")?;
+    Some(args.get(index + 1).cloned().unwrap_or_default())
+}
+
+/// Hand `path` to the running instance as UTF-16 through `WM_COPYDATA`.
+fn forward_locksmith_path(hwnd: HWND, path: &str) {
+    let mut wide_path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut data = CopyData {
+        dw_data: COPYDATA_LOCKSMITH,
+        cb_data: (wide_path.len() * 2) as u32,
+        lp_data: wide_path.as_mut_ptr() as *mut core::ffi::c_void,
+    };
+    // WM_COPYDATA requires SendMessage (the data is only valid for the call).
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&mut data as *mut CopyData as isize)),
+        );
+    }
+    log(&format!("forwarded locksmith path to the running instance: {path}"));
+}
+
 /// Bring the already-running window to the front and tell it to show itself.
 /// Returns false when no instance window exists yet.
-fn activate_existing_instance() -> bool {
+///
+/// `lock_path` forwards a `--locksmith` request to that instance instead of
+/// opening the settings page.
+fn activate_existing_instance(lock_path: Option<&str>) -> bool {
     let class_w = wide(CLS_MAIN);
     let hwnd = match unsafe {
         FindWindowW(
@@ -410,6 +496,12 @@ fn activate_existing_instance() -> bool {
         }
         let _ = SetForegroundWindow(hwnd);
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
+    }
+    if let Some(path) = lock_path {
+        forward_locksmith_path(hwnd, path);
+        return true;
+    }
+    unsafe {
         // The second process holds the foreground right the shell granted it,
         // so it can raise the running window even though that window is idle.
         let message = if launch_wants_flyout() {
@@ -470,20 +562,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--audio-test") {
         return audio_test();
     }
+    if std::env::args().any(|a| a == "--lock-test") {
+        let args: Vec<String> = std::env::args().collect();
+        let index = args.iter().position(|a| a == "--lock-test").unwrap_or(0);
+        let path = args.get(index + 1).cloned().unwrap_or_default();
+        let scan = locksmith::find_holders(std::path::Path::new(&path));
+        log(&format!("lock-test: {} holder(s), denied={}, error={}", scan.holders.len(), scan.denied, scan.error));
+        for holder in &scan.holders {
+            log(&format!("lock-test: {} (pid {}) handles={}", holder.name, holder.pid, holder.handles.len()));
+            for handle in &holder.handles {
+                log(&format!("lock-test:   [{}] {}", handle.kind, handle.path));
+            }
+        }
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--keep-flyout") {
         KEEP_FLYOUT.store(1, Ordering::Relaxed);
     }
 
-    // A second launch must not create a second tray icon or scheduler.
+    // A second launch must not create a second tray icon or scheduler; a
+    // `--locksmith` request is forwarded to the running instance instead.
+    let locksmith_path = launch_locksmith_path();
     if claim_single_instance() {
         for _ in 0..20 {
-            if activate_existing_instance() {
+            if activate_existing_instance(locksmith_path.as_deref()) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
         return Ok(());
     }
+
+    // Per-user Explorer context menu entries; registry problems are logged and
+    // never abort startup.
+    register_context_menu();
 
     let (mut cfg, warning) = Config::load();
     if let Some(w) = warning {
@@ -543,6 +655,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             flyout_anim: 1.0,
             flyout_base: (0, 0, 0, 0),
             light,
+            locksmith: None,
+            lock_target: String::new(),
+            lock_expanded: Vec::new(),
+            lock_restart: Vec::new(),
+            lock_scroll: 0.0,
+            lock_message: String::new(),
             cfg,
             _tray: tray,
         });
@@ -569,6 +687,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         unsafe {
             let _ = PostMessageW(Some(main_hwnd), WM_TRAY_CLICK, WPARAM(0), LPARAM(0));
         }
+    }
+    // A WM_COPYDATA forwarded path may have arrived while the window existed
+    // but the app state did not; prefer it over this launch's own argument.
+    let pending_lock = PENDING_LOCK_PATH
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.take());
+    if let Some(path) = pending_lock.or(locksmith_path) {
+        open_locksmith(Some(path));
     }
 
     // Catch up immediately: the machine may have been off when the schedule
@@ -834,9 +961,11 @@ fn create_icon_bitmap(ctx: &ID2D1DeviceContext) -> Option<ID2D1Bitmap> {
 fn make_tray(hwnd: HWND) -> BoxResult<TrayIcon> {
     let menu = Menu::new();
     let settings = MenuItem::new("打开设置", true, None);
+    let locksmith_item = MenuItem::new("谁在占用文件…", true, None);
     let switch_now = MenuItem::new("立即切换主题", true, None);
     let quit_item = MenuItem::new("退出", true, None);
     menu.append(&settings)?;
+    menu.append(&locksmith_item)?;
     menu.append(&switch_now)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&quit_item)?;
@@ -853,6 +982,7 @@ fn make_tray(hwnd: HWND) -> BoxResult<TrayIcon> {
 
     let raw = hwnd.0 as isize;
     let settings_id = settings.id().clone();
+    let locksmith_id = locksmith_item.id().clone();
     let switch_id = switch_now.id().clone();
     let quit_id = quit_item.id().clone();
     std::thread::spawn(move || {
@@ -886,6 +1016,8 @@ fn make_tray(hwnd: HWND) -> BoxResult<TrayIcon> {
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == settings_id {
                     post(WM_TRAY_SETTINGS);
+                } else if event.id == locksmith_id {
+                    post(WM_TRAY_LOCKSMITH);
                 } else if event.id == switch_id {
                     post(WM_TRAY_SWITCH);
                 } else if event.id == quit_id {
@@ -1286,6 +1418,10 @@ fn paint_main() {
                 caption_glyph(ctx, kind, rect, brush);
             }
 
+            // ---- page body: settings or the file-locksmith toolbox ----
+            if app.locksmith.is_some() {
+                paint_locksmith(ctx, r, f, b, app, w, app.main.size.1);
+            } else {
             // ---- master card: Light Switch ----
             let (ml, mt, mr, mb) = rects.master;
             fill(ctx, rr(ml, mt, mr, mb, 12.0), &b.card);
@@ -1538,6 +1674,7 @@ fn paint_main() {
                     );
                 }
             }
+            }
         }
         let _ = r.end();
     });
@@ -1762,6 +1899,946 @@ fn paint_flyout() {
         }
         let _ = r.end();
     });
+}
+
+// ------------------------------------------------------------- locksmith --
+
+/// Geometry of the file-locksmith page, in DIP.
+struct LockLayout {
+    choose_file: (f32, f32, f32, f32),
+    choose_folder: (f32, f32, f32, f32),
+    back: (f32, f32, f32, f32),
+    refresh: (f32, f32, f32, f32),
+    path: (f32, f32, f32, f32),
+    path_text_y: f32,
+    message_y: f32,
+    section_y: f32,
+    list_top: f32,
+    list_bottom: f32,
+    hint_y: f32,
+    row_heights: Vec<f32>,
+}
+
+fn lock_layout(w: f32, h: f32, app: &App) -> LockLayout {
+    let top = 50.0;
+    let back = (w - LOCK_PAD - 84.0, top, w - LOCK_PAD, top + LOCK_BUTTON_H);
+    let choose_folder = (back.0 - 8.0 - 96.0, top, back.0 - 8.0, top + LOCK_BUTTON_H);
+    let choose_file = (
+        choose_folder.0 - 8.0 - 84.0,
+        top,
+        choose_folder.0 - 8.0,
+        top + LOCK_BUTTON_H,
+    );
+    let refresh = (w - LOCK_PAD - 26.0, 186.0, w - LOCK_PAD, 212.0);
+    let list_top = 218.0;
+    let list_bottom = (h - 44.0).max(list_top + LOCK_ROW);
+    let hint_y = list_bottom + 10.0;
+
+    let mut row_heights = Vec::new();
+    if let Some(scan) = app.locksmith.as_ref() {
+        row_heights.reserve(scan.holders.len());
+        for (index, holder) in scan.holders.iter().enumerate() {
+            let expanded = app.lock_expanded.get(index).copied().unwrap_or(false);
+            let extra = if expanded {
+                holder.handles.len() as f32 * LOCK_HANDLE_ROW
+            } else {
+                0.0
+            };
+            row_heights.push(LOCK_ROW + extra);
+        }
+    }
+    LockLayout {
+        choose_file,
+        choose_folder,
+        back,
+        refresh,
+        path: (LOCK_PAD, 100.0, w - LOCK_PAD, 164.0),
+        path_text_y: 132.0,
+        message_y: 168.0,
+        section_y: 190.0,
+        list_top,
+        list_bottom,
+        hint_y,
+        row_heights,
+    }
+}
+
+/// Right-hand controls of one holder row: (`结束后重启` checkbox, `结束任务`
+/// button). All rows share the same x positions.
+fn lock_row_actions(w: f32, row_y: f32) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+    let right = w - 28.0;
+    let end = (right - 84.0, row_y + 11.0, right, row_y + 41.0);
+    let label_x2 = end.0 - 10.0;
+    let label_x1 = label_x2 - 64.0;
+    let check = (label_x1 - 19.0, row_y + 19.0, label_x1 - 5.0, row_y + 33.0);
+    (check, end)
+}
+
+fn lock_max_scroll(app: &App) -> f32 {
+    let layout = lock_layout(app.main.size.0, app.main.size.1, app);
+    let content: f32 = layout.row_heights.iter().sum();
+    let viewport = (layout.list_bottom - layout.list_top).max(1.0);
+    (content - viewport).max(0.0)
+}
+
+fn lock_hit(app: &App, w: f32, h: f32, x: f32, y: f32) -> Target {
+    let layout = lock_layout(w, h, app);
+    if inside(layout.choose_file, x, y) {
+        return Target::LockChooseFile;
+    }
+    if inside(layout.choose_folder, x, y) {
+        return Target::LockChooseFolder;
+    }
+    if inside(layout.back, x, y) {
+        return Target::LockBack;
+    }
+    if inside(layout.refresh, x, y) {
+        return Target::LockRefresh;
+    }
+    let Some(scan) = app.locksmith.as_ref() else {
+        return Target::None;
+    };
+    let mut row_y = layout.list_top - app.lock_scroll;
+    for (index, _) in scan.holders.iter().enumerate() {
+        let block_h = layout.row_heights.get(index).copied().unwrap_or(LOCK_ROW);
+        if y >= row_y && y < row_y + block_h && y >= layout.list_top && y < layout.list_bottom {
+            let (check, end) = lock_row_actions(w, row_y);
+            // The checkbox owns its label too, so the whole control is one hit
+            // target instead of a 14 DIP square.
+            let restart_hit = (check.0 - 4.0, check.1 - 4.0, end.0 - 10.0, check.3 + 4.0);
+            if inside(end, x, y) {
+                return Target::LockEndTask(index);
+            }
+            if inside(restart_hit, x, y) {
+                return Target::LockRestart(index);
+            }
+            if y < row_y + LOCK_ROW {
+                return Target::LockRow(index);
+            }
+            // Expanded handle lines are informative only.
+            return Target::None;
+        }
+        row_y += block_h;
+    }
+    Target::None
+}
+
+/// Width of `value` in DIP, measured with DirectWrite so eliding long paths
+/// follows the real glyph advances rather than a character-count guess.
+fn measure_text(r: &Renderer, value: &str, format: &IDWriteTextFormat) -> f32 {
+    let wide_value: Vec<u16> = value.encode_utf16().collect();
+    if wide_value.is_empty() {
+        return 0.0;
+    }
+    let Ok(layout) = (unsafe {
+        r.dwrite
+            .CreateTextLayout(&wide_value, format, 100_000.0, 100.0)
+    }) else {
+        return 0.0;
+    };
+    unsafe {
+        let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+        return 0.0;
+    }
+    metrics.width
+}
+
+/// Clip `value` to `max_width` with a trailing ellipsis.
+fn ellipsize(r: &Renderer, value: &str, format: &IDWriteTextFormat, max_width: f32) -> String {
+    if max_width <= 0.0 {
+        return String::new();
+    }
+    if measure_text(r, value, format) <= max_width {
+        return value.to_string();
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let (mut low, mut high) = (0usize, chars.len());
+    while low < high {
+        let mid = (low + high + 1) / 2;
+        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
+        if measure_text(r, &candidate, format) <= max_width {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    chars[..low].iter().collect::<String>() + "…"
+}
+
+fn paint_lock_row(
+    ctx: &ID2D1DeviceContext,
+    r: &Renderer,
+    f: &Formats,
+    b: &Brushes,
+    app: &App,
+    holder: &locksmith::Holder,
+    index: usize,
+    row_y: f32,
+    w: f32,
+    block_h: f32,
+) {
+    let expanded = app.lock_expanded.get(index).copied().unwrap_or(false);
+    let row_right = w - 28.0;
+
+    let card = rr(LOCK_PAD, row_y + 3.0, row_right, row_y + block_h - 3.0, 8.0);
+    fill(ctx, card, &b.card);
+    let row_hover = app.hover_amount(Target::LockRow(index));
+    if row_hover > 0.001 {
+        hover_fill(ctx, b, card, row_hover * 0.7);
+    }
+
+    // Expand chevron.
+    text(
+        r,
+        if expanded { "\u{E70D}" } else { "\u{E76C}" },
+        &f.icon,
+        &b.text2,
+        26.0,
+        row_y + 18.0,
+        16.0,
+        18.0,
+    );
+
+    // Process icon placeholder: tinted rounded square with the initial.
+    let icon = (48.0, row_y + 12.0, 76.0, row_y + 40.0);
+    fill_color(
+        ctx,
+        b,
+        rr(icon.0, icon.1, icon.2, icon.3, 8.0),
+        rgba(b.accent_rgba.r, b.accent_rgba.g, b.accent_rgba.b, 0.16),
+    );
+    let initial = holder
+        .name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string());
+    text(
+        r,
+        &initial,
+        &f.center,
+        &b.accent,
+        icon.0,
+        icon.1 + 4.0,
+        icon.2 - icon.0,
+        20.0,
+    );
+
+    let (check, end) = lock_row_actions(w, row_y);
+    let name_x = 88.0;
+    let name_w = (check.0 - 12.0 - name_x).max(60.0);
+    let name = ellipsize(r, &holder.name, &f.body, name_w);
+    text(r, &name, &f.body, &b.text, name_x, row_y + 8.0, name_w, 20.0);
+    text(
+        r,
+        &format!("PID {}", holder.pid),
+        &f.caption,
+        &b.text2,
+        name_x,
+        row_y + 29.0,
+        name_w,
+        16.0,
+    );
+
+    // "结束后重启" checkbox.
+    let checked = app.lock_restart.get(index).copied().unwrap_or(false);
+    let check_hover = app.hover_amount(Target::LockRestart(index));
+    if check_hover > 0.001 {
+        hover_fill(
+            ctx,
+            b,
+            rr(check.0 - 4.0, check.1 - 4.0, check.2 + 4.0, check.3 + 4.0, 4.0),
+            check_hover,
+        );
+    }
+    let box_shape = rr(check.0, check.1, check.2, check.3, 4.0);
+    let box_color = if checked {
+        b.accent_rgba
+    } else if app.light {
+        rgba(1.0, 1.0, 1.0, 0.92)
+    } else {
+        rgba(1.0, 1.0, 1.0, 0.10)
+    };
+    fill_color(ctx, b, box_shape, box_color);
+    stroke(ctx, box_shape, &b.stroke);
+    if checked {
+        // MDL2 CheckMark; the glyph box is wider than the square so it is
+        // nudged up/left to sit centred on the fill.
+        text(
+            r,
+            "\u{E73E}",
+            &f.icon,
+            &b.knob,
+            check.0 - 2.0,
+            check.1 - 2.0,
+            18.0,
+            18.0,
+        );
+    }
+    text(
+        r,
+        "结束后重启",
+        &f.caption,
+        &b.text2,
+        check.2 + 5.0,
+        row_y + 18.0,
+        64.0,
+        16.0,
+    );
+
+    // "结束任务": an accent-less button surface with hover feedback.
+    let end_shape = rr(end.0, end.1, end.2, end.3, 8.0);
+    fill_color(
+        ctx,
+        b,
+        end_shape,
+        if app.light {
+            rgba(0.0, 0.0, 0.0, 0.045)
+        } else {
+            rgba(1.0, 1.0, 1.0, 0.07)
+        },
+    );
+    let end_hover = app.hover_amount(Target::LockEndTask(index));
+    if end_hover > 0.001 {
+        hover_fill(ctx, b, end_shape, end_hover);
+    }
+    stroke(ctx, end_shape, &b.stroke);
+    text(
+        r,
+        "结束任务",
+        &f.center,
+        &b.text,
+        end.0,
+        end.1 + (end.3 - end.1 - 18.0) / 2.0,
+        end.2 - end.0,
+        18.0,
+    );
+
+    // Expanded handle paths sit under the row body.
+    if expanded {
+        let handle_x = 88.0;
+        let handle_w = (row_right - 12.0 - handle_x).max(80.0);
+        for (offset, handle) in holder.handles.iter().enumerate() {
+            let line = format!("· {}：{}", handle.kind, handle.path);
+            let shown = ellipsize(r, &line, &f.caption, handle_w);
+            text(
+                r,
+                &shown,
+                &f.caption,
+                &b.text2,
+                handle_x,
+                row_y + LOCK_ROW + offset as f32 * LOCK_HANDLE_ROW + 3.0,
+                handle_w,
+                16.0,
+            );
+        }
+    }
+}
+
+fn paint_locksmith(
+    ctx: &ID2D1DeviceContext,
+    r: &Renderer,
+    f: &Formats,
+    b: &Brushes,
+    app: &App,
+    w: f32,
+    h: f32,
+) {
+    let Some(scan) = app.locksmith.as_ref() else {
+        return;
+    };
+    let layout = lock_layout(w, h, app);
+    let hover = |target: Target| app.hover_amount(target);
+
+    text(r, "文件占用", &f.heading, &b.text, LOCK_PAD, 54.0, 300.0, 22.0);
+    text(
+        r,
+        "查看哪个进程正在使用文件或文件夹",
+        &f.caption,
+        &b.text2,
+        LOCK_PAD,
+        78.0,
+        460.0,
+        18.0,
+    );
+    button(
+        ctx,
+        r,
+        f,
+        b,
+        layout.choose_file,
+        "选择文件",
+        false,
+        hover(Target::LockChooseFile),
+    );
+    button(
+        ctx,
+        r,
+        f,
+        b,
+        layout.choose_folder,
+        "选择文件夹",
+        false,
+        hover(Target::LockChooseFolder),
+    );
+    button(ctx, r, f, b, layout.back, "返回设置", false, hover(Target::LockBack));
+
+    // Path card.
+    let (pl, pt, pr, pb) = layout.path;
+    let card = rr(pl, pt, pr, pb, 12.0);
+    fill(ctx, card, &b.card);
+    stroke(ctx, card, &b.stroke);
+    text(r, "路径", &f.caption, &b.text2, pl + 18.0, pt + 10.0, 80.0, 16.0);
+    let path_width = (pr - pl - 36.0).max(80.0);
+    if app.lock_target.is_empty() {
+        text(
+            r,
+            "尚未选择，点击右上角选择文件或文件夹",
+            &f.body,
+            &b.text2,
+            pl + 18.0,
+            layout.path_text_y,
+            path_width,
+            20.0,
+        );
+    } else {
+        let shown = ellipsize(r, &app.lock_target, &f.body, path_width);
+        text(
+            r,
+            &shown,
+            &f.body,
+            &b.text,
+            pl + 18.0,
+            layout.path_text_y,
+            path_width,
+            20.0,
+        );
+    }
+
+    // Status / error line.
+    if !app.lock_message.is_empty() {
+        text(
+            r,
+            &app.lock_message,
+            &f.caption,
+            &b.text2,
+            LOCK_PAD,
+            layout.message_y,
+            (w - LOCK_PAD * 2.0).max(80.0),
+            16.0,
+        );
+    }
+
+    // Section header: title on the left, count plus refresh on the right.
+    text(
+        r,
+        "占用进程",
+        &f.body,
+        &b.text,
+        LOCK_PAD,
+        layout.section_y,
+        200.0,
+        18.0,
+    );
+    let checking = app.lock_message == "正在检查…";
+    let count = if checking {
+        "正在检查…".to_string()
+    } else if scan.denied > 0 {
+        format!("共 {} 个进程 · {} 个无权限", scan.holders.len(), scan.denied)
+    } else {
+        format!("共 {} 个进程", scan.holders.len())
+    };
+    let count_x2 = layout.refresh.0 - 8.0;
+    text(
+        r,
+        &count,
+        &f.value,
+        &b.text2,
+        count_x2 - 220.0,
+        layout.section_y,
+        220.0,
+        18.0,
+    );
+    icon_button(
+        ctx,
+        r,
+        f,
+        b,
+        layout.refresh,
+        "\u{E72C}",
+        hover(Target::LockRefresh),
+    );
+
+    // Scrollable process list.
+    let viewport = (layout.list_bottom - layout.list_top).max(1.0);
+    let content: f32 = layout.row_heights.iter().sum();
+    let max_scroll = (content - viewport).max(0.0);
+    let clip = D2D_RECT_F {
+        left: 0.0,
+        top: layout.list_top,
+        right: w,
+        bottom: layout.list_bottom,
+    };
+    unsafe {
+        let _ = ctx.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+
+    if scan.holders.is_empty() {
+        let empty = if !scan.error.is_empty() {
+            scan.error.clone()
+        } else if app.lock_target.is_empty() {
+            "选择文件或文件夹以查看占用情况".to_string()
+        } else {
+            "没有进程正在使用这个路径".to_string()
+        };
+        text(
+            r,
+            &empty,
+            &f.center,
+            &b.text2,
+            LOCK_PAD,
+            layout.list_top + (viewport - 20.0) * 0.5,
+            (w - LOCK_PAD * 2.0).max(80.0),
+            20.0,
+        );
+    }
+
+    let mut row_y = layout.list_top - app.lock_scroll;
+    for (index, holder) in scan.holders.iter().enumerate() {
+        let block_h = layout.row_heights.get(index).copied().unwrap_or(LOCK_ROW);
+        if row_y + block_h > layout.list_top && row_y < layout.list_bottom {
+            paint_lock_row(ctx, r, f, b, app, holder, index, row_y, w, block_h);
+        }
+        row_y += block_h;
+    }
+
+    unsafe {
+        let _ = ctx.PopAxisAlignedClip();
+    }
+
+    // Thin scrollbar while the list overflows.
+    if max_scroll > 0.0 {
+        let track_x1 = w - LOCK_PAD - 3.0;
+        let track_x2 = w - LOCK_PAD;
+        fill(
+            ctx,
+            rr(track_x1, layout.list_top, track_x2, layout.list_bottom, 1.5),
+            &b.track,
+        );
+        let ratio = (viewport / content).clamp(0.0, 1.0);
+        let thumb_h = (viewport * ratio).clamp(28.0, viewport);
+        let t = (app.lock_scroll / max_scroll).clamp(0.0, 1.0);
+        let thumb_y = layout.list_top + t * (viewport - thumb_h);
+        let color = if app.light {
+            rgba(0.0, 0.0, 0.0, 0.30)
+        } else {
+            rgba(1.0, 1.0, 1.0, 0.32)
+        };
+        fill_color(
+            ctx,
+            b,
+            rr(track_x1, thumb_y, track_x2, thumb_y + thumb_h, 1.5),
+            color,
+        );
+    }
+
+    // Bottom hint.
+    text(
+        r,
+        "提示：结束任务只应在确认对方没有未保存内容时使用。",
+        &f.caption,
+        &b.text2,
+        LOCK_PAD,
+        layout.hint_y,
+        (w - LOCK_PAD * 2.0).max(80.0),
+        18.0,
+    );
+}
+
+enum LockAction {
+    ChooseFile,
+    ChooseFolder,
+    Back,
+    Refresh,
+    EndTask(usize),
+}
+
+fn back_to_settings() {
+    APP.with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else { return };
+        let Some(app) = guard.as_mut() else { return };
+        app.locksmith = None;
+        app.lock_message.clear();
+        unsafe {
+            let _ = InvalidateRect(Some(app.main.hwnd), None, false);
+        }
+    });
+}
+
+/// Enter the page, paint one frame, then run the scan. Returns the target that
+/// was scanned so the caller can log it.
+fn open_locksmith(target: Option<String>) {
+    let hwnd = APP.with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else { return None };
+        let Some(app) = guard.as_mut() else { return None };
+        if let Some(path) = target {
+            app.lock_target = path;
+            app.lock_scroll = 0.0;
+        }
+        app.locksmith = Some(locksmith::Scan::default());
+        app.lock_expanded.clear();
+        app.lock_restart.clear();
+        app.lock_scroll = 0.0;
+        app.lock_message = if app.lock_target.trim().is_empty() {
+            String::new()
+        } else {
+            "正在检查…".to_string()
+        };
+        unsafe {
+            let _ = ShowWindow(app.main.hwnd, SW_SHOW);
+            if IsIconic(app.main.hwnd).as_bool() {
+                let _ = ShowWindow(app.main.hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(app.main.hwnd);
+            let _ = InvalidateRect(Some(app.main.hwnd), None, false);
+        }
+        Some(app.main.hwnd)
+    });
+    let Some(hwnd) = hwnd else { return };
+
+    // Paint the "checking" frame before the synchronous scan blocks the UI
+    // thread, so the page never looks unresponsive.
+    unsafe {
+        let _ = UpdateWindow(hwnd);
+    }
+    let target = APP.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|app| app.lock_target.clone()))
+            .unwrap_or_default()
+    });
+    let scan = if target.trim().is_empty() {
+        locksmith::Scan::default()
+    } else {
+        locksmith::find_holders(std::path::Path::new(&target))
+    };
+    APP.with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else { return };
+        let Some(app) = guard.as_mut() else { return };
+        app.lock_expanded = vec![false; scan.holders.len()];
+        app.lock_restart = vec![false; scan.holders.len()];
+        app.locksmith = Some(scan);
+        app.lock_scroll = 0.0;
+        app.lock_message.clear();
+        unsafe {
+            let _ = InvalidateRect(Some(app.main.hwnd), None, false);
+        }
+    });
+    log(&format!("locksmith: opened for {target}"));
+}
+
+/// Re-run the scan for the current path (header refresh icon / after ending a
+/// task).
+fn refresh_locksmith() {
+    let target = APP.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|app| app.lock_target.clone()))
+            .unwrap_or_default()
+    });
+    if target.trim().is_empty() {
+        APP.with(|slot| {
+            let Ok(mut guard) = slot.try_borrow_mut() else { return };
+            let Some(app) = guard.as_mut() else { return };
+            app.lock_message = "请先选择文件或文件夹".to_string();
+            unsafe {
+                let _ = InvalidateRect(Some(app.main.hwnd), None, false);
+            }
+        });
+        return;
+    }
+    open_locksmith(Some(target));
+}
+
+/// Pick a file or folder with the shell dialog (`IFileOpenDialog`).
+fn choose_lock_path(folders: bool) -> Result<Option<String>, String> {
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(
+            &FileOpenDialog,
+            None::<&windows::core::IUnknown>,
+            CLSCTX_INPROC_SERVER,
+        )
+        .map_err(|error| format!("{error}"))?;
+        let mut options = FOS_FORCEFILESYSTEM;
+        if folders {
+            options = options | FOS_PICKFOLDERS;
+        }
+        dialog
+            .SetOptions(options)
+            .map_err(|error| format!("{error}"))?;
+        match dialog.Show(None) {
+            Ok(()) => {}
+            // 0x800704C7 = HRESULT_FROM_WIN32(ERROR_CANCELLED): the user closed
+            // the dialog, which is not an error worth reporting.
+            Err(error) if error.code().0 as u32 == 0x8007_04C7 => return Ok(None),
+            Err(error) => return Err(format!("{error}")),
+        }
+        let item: IShellItem = dialog.GetResult().map_err(|error| format!("{error}"))?;
+        let name = item
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .map_err(|error| format!("{error}"))?;
+        if name.is_null() {
+            return Ok(None);
+        }
+        let path = String::from_utf16_lossy(name.as_wide());
+        CoTaskMemFree(Some(name.0 as *const core::ffi::c_void));
+        Ok(Some(path))
+    }
+}
+
+fn pick_lock_target(folders: bool) {
+    match choose_lock_path(folders) {
+        Ok(Some(path)) => {
+            log(&format!("locksmith: picked {path}"));
+            open_locksmith(Some(path));
+        }
+        Ok(None) => {}
+        Err(error) => {
+            log(&format!("locksmith: file dialog failed: {error}"));
+            APP.with(|slot| {
+                let Ok(mut guard) = slot.try_borrow_mut() else { return };
+                let Some(app) = guard.as_mut() else { return };
+                app.lock_message = format!("无法打开选择窗口：{error}");
+                unsafe {
+                    let _ = InvalidateRect(Some(app.main.hwnd), None, false);
+                }
+            });
+        }
+    }
+}
+
+fn end_lock_task(index: usize) {
+    let mut message = String::new();
+    APP.with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else { return };
+        let Some(app) = guard.as_mut() else { return };
+        let Some(holder) = app
+            .locksmith
+            .as_ref()
+            .and_then(|scan| scan.holders.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let restart = app.lock_restart.get(index).copied().unwrap_or(false);
+        match locksmith::end_process(holder.pid) {
+            Ok(()) => {
+                if restart {
+                    // Give Windows a moment to tear the process down before
+                    // relaunching its exe; ending is synchronous for the caller
+                    // but the image lock is released asynchronously.
+                    std::thread::sleep(Duration::from_millis(120));
+                    match locksmith::restart_process(&holder.exe, &holder.command_line) {
+                        Ok(()) => message = format!("已结束并重启 {}", holder.name),
+                        Err(error) => {
+                            message = format!("已结束 {}，但重启失败：{error}", holder.name)
+                        }
+                    }
+                } else {
+                    message = format!("已结束 {}", holder.name);
+                }
+                // Refresh the row list from the live process table.
+                let target = app.lock_target.clone();
+                let scan = locksmith::find_holders(std::path::Path::new(&target));
+                app.lock_expanded = vec![false; scan.holders.len()];
+                app.lock_restart = vec![false; scan.holders.len()];
+                app.locksmith = Some(scan);
+                app.lock_scroll = app.lock_scroll.clamp(0.0, lock_max_scroll(app));
+            }
+            Err(error) => message = format!("结束 {} 失败：{error}", holder.name),
+        }
+        app.lock_message = message.clone();
+        unsafe {
+            let _ = InvalidateRect(Some(app.main.hwnd), None, false);
+        }
+    });
+    log(&format!("locksmith: {message}"));
+}
+
+fn toggle_lock_restart(app: &mut App, index: usize) {
+    if let Some(flag) = app.lock_restart.get_mut(index) {
+        *flag = !*flag;
+    }
+}
+
+fn toggle_lock_row(app: &mut App, index: usize) {
+    if let Some(flag) = app.lock_expanded.get_mut(index) {
+        *flag = !*flag;
+    }
+    app.lock_scroll = app.lock_scroll.clamp(0.0, lock_max_scroll(app));
+}
+
+fn run_lock_action(action: LockAction) {
+    match action {
+        LockAction::ChooseFile => pick_lock_target(false),
+        LockAction::ChooseFolder => pick_lock_target(true),
+        LockAction::Back => back_to_settings(),
+        LockAction::Refresh => refresh_locksmith(),
+        LockAction::EndTask(index) => end_lock_task(index),
+    }
+}
+
+/// Wheel scrolling for the locksmith list (`WM_MOUSEWHEEL` on the main window).
+fn main_wheel(wparam: WPARAM) {
+    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    if delta == 0 {
+        return;
+    }
+    let mut moved = false;
+    APP.with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else { return };
+        let Some(app) = guard.as_mut() else { return };
+        if app.locksmith.is_none() {
+            return;
+        }
+        let max_scroll = lock_max_scroll(app);
+        if max_scroll <= 0.0 {
+            return;
+        }
+        let next = (app.lock_scroll - delta as f32 / 120.0 * LOCK_WHEEL_STEP)
+            .clamp(0.0, max_scroll);
+        if (next - app.lock_scroll).abs() > 0.01 {
+            app.lock_scroll = next;
+            moved = true;
+        }
+    });
+    if moved {
+        let main = HWND(MAIN_HWND.load(Ordering::Relaxed) as *mut core::ffi::c_void);
+        unsafe {
+            let _ = InvalidateRect(Some(main), None, false);
+        }
+    }
+}
+
+/// Decode the UTF-16 path carried by a `WM_COPYDATA` message.
+unsafe fn lock_path_from_copy_data(lparam: LPARAM) -> Option<String> {
+    let data = lparam.0 as *const CopyData;
+    if data.is_null() {
+        return None;
+    }
+    let data = unsafe { &*data };
+    if data.dw_data != COPYDATA_LOCKSMITH || data.lp_data.is_null() || data.cb_data < 2 {
+        return None;
+    }
+    let units = data.cb_data as usize / 2;
+    let buffer = unsafe { std::slice::from_raw_parts(data.lp_data as *const u16, units) };
+    let path = String::from_utf16_lossy(buffer);
+    Some(path.trim_end_matches('\0').to_string())
+}
+
+// -------------------------------------------------- Explorer integration --
+
+fn registry_string(subkey: &str, name: Option<&str>) -> Option<String> {
+    let subkey_w = wide(subkey);
+    let name_w = name.map(wide);
+    let name_ptr = name_w
+        .as_ref()
+        .map(|value| windows::core::PCWSTR(value.as_ptr()))
+        .unwrap_or_else(windows::core::PCWSTR::null);
+    let mut buffer = vec![0u16; 4096];
+    let mut size = (buffer.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows::core::PCWSTR(subkey_w.as_ptr()),
+            name_ptr,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if status.0 != 0 || size < 2 {
+        return None;
+    }
+    let chars = (size as usize / 2).saturating_sub(1).min(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..chars]))
+}
+
+/// Write one `REG_SZ` only when the stored value differs (or is missing).
+fn ensure_registry_value(subkey: &str, name: Option<&str>, value: &str) {
+    if registry_string(subkey, name).as_deref() == Some(value) {
+        return;
+    }
+    let subkey_w = wide(subkey);
+    let mut key = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            windows::core::PCWSTR(subkey_w.as_ptr()),
+            None,
+            windows::core::PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        )
+    };
+    if status.0 != 0 {
+        log(&format!("context menu: cannot create {subkey} ({})", status.0));
+        return;
+    }
+    let name_w = name.map(wide);
+    let name_ptr = name_w
+        .as_ref()
+        .map(|value| windows::core::PCWSTR(value.as_ptr()))
+        .unwrap_or_else(windows::core::PCWSTR::null);
+    let data: Vec<u8> = wide(value)
+        .iter()
+        .flat_map(|unit| unit.to_ne_bytes())
+        .collect();
+    let status = unsafe { RegSetValueExW(key, name_ptr, None, REG_SZ, Some(data.as_slice())) };
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    if status.0 != 0 {
+        log(&format!("context menu: cannot write {subkey} ({})", status.0));
+    }
+}
+
+/// Register "用 Lumina 查看占用" on files and folders under HKCU (no admin).
+/// Runs on every launch but only writes values that are missing or stale.
+fn register_context_menu() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe = exe.display().to_string();
+    let icon = exe.clone();
+    let command_file = format!("\"{exe}\" --locksmith \"%1\"");
+    let command_background = format!("\"{exe}\" --locksmith \"%V\"");
+    let entries: [(&str, &str); 3] = [
+        (
+            r"Software\Classes\*\shell\LuminaLocksmith",
+            command_file.as_str(),
+        ),
+        (
+            r"Software\Classes\Directory\shell\LuminaLocksmith",
+            command_file.as_str(),
+        ),
+        (
+            r"Software\Classes\Directory\Background\shell\LuminaLocksmith",
+            command_background.as_str(),
+        ),
+    ];
+    for (key, command) in entries {
+        ensure_registry_value(key, None, "用 Lumina 查看占用");
+        ensure_registry_value(key, Some("Icon"), &icon);
+        ensure_registry_value(&format!("{key}\\command"), None, command);
+    }
 }
 
 // -------------------------------------------------------------------- tests --
@@ -2269,6 +3346,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             open_settings();
             return LRESULT(0);
         }
+        WM_TRAY_LOCKSMITH => {
+            // Keep whatever path is already selected; only re-scan when the
+            // page is entered for the first time.
+            open_locksmith(None);
+            return LRESULT(0);
+        }
+        WM_COPYDATA => {
+            // A second launch forwarded `--locksmith <path>` to this instance.
+            if let Some(path) = unsafe { lock_path_from_copy_data(lparam) } {
+                let ready = APP.with(|slot| {
+                    slot.try_borrow()
+                        .map(|guard| guard.is_some())
+                        .unwrap_or(false)
+                });
+                if ready {
+                    open_locksmith(Some(path));
+                } else if let Ok(mut pending) = PENDING_LOCK_PATH.lock() {
+                    *pending = Some(path);
+                }
+            }
+            // TRUE: the message was handled and the sender may free its data.
+            return LRESULT(1);
+        }
         WM_TRAY_SWITCH => {
             apply_theme_now();
             return LRESULT(0);
@@ -2537,6 +3637,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     win.formats = None;
                     win.brushes = None;
+                    // A shorter window means less list viewport.
+                    if !is_flyout && app.locksmith.is_some() {
+                        let max_scroll = lock_max_scroll(app);
+                        app.lock_scroll = app.lock_scroll.clamp(0.0, max_scroll);
+                    }
                 }
             });
             unsafe { InvalidateRect(Some(hwnd), None, false) };
@@ -2551,6 +3656,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 main_move(x, y);
             }
             unsafe { InvalidateRect(Some(hwnd), None, false) };
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if !is_flyout {
+                main_wheel(wparam);
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -2661,10 +3772,14 @@ fn quit() {
 
 // -------------------------------------------------------------------- input --
 
-fn hit_main(w: f32, x: f32, y: f32) -> Target {
+fn hit_main(app: &App, x: f32, y: f32) -> Target {
+    let w = app.main.size.0;
     if y <= TITLE_H {
         // Caption buttons belong to the system frame.
         return Target::None;
+    }
+    if app.locksmith.is_some() {
+        return lock_hit(app, w, app.main.size.1, x, y);
     }
     let r = theme_rects(w);
     if inside(r.master_switch, x, y) {
@@ -2718,8 +3833,7 @@ fn main_move(x: f32, y: f32) {
         let Ok(mut g) = slot.try_borrow_mut() else { return };
         let Some(app) = g.as_mut() else { return };
         let dpi = app.main.dpi;
-        let w = app.main.size.0;
-        let target = hit_main(w, x / dpi, y / dpi);
+        let target = hit_main(app, x / dpi, y / dpi);
         if app.hover != target {
             app.hover = target;
             anim_needed = true;
@@ -2737,12 +3851,25 @@ fn main_down(x: f32, y: f32) {
     let mut max_clicked = false;
     let mut min_clicked = false;
     let mut autostart = None;
+    let mut lock_action: Option<LockAction> = None;
     APP.with(|slot| {
         let Ok(mut g) = slot.try_borrow_mut() else { return };
         let Some(app) = g.as_mut() else { return };
         let dpi = app.main.dpi;
-        let w = app.main.size.0;
-        let target = hit_main(w, x / dpi, y / dpi);
+        let target = hit_main(app, x / dpi, y / dpi);
+        if app.locksmith.is_some() {
+            match target {
+                Target::LockChooseFile => lock_action = Some(LockAction::ChooseFile),
+                Target::LockChooseFolder => lock_action = Some(LockAction::ChooseFolder),
+                Target::LockBack => lock_action = Some(LockAction::Back),
+                Target::LockRefresh => lock_action = Some(LockAction::Refresh),
+                Target::LockEndTask(index) => lock_action = Some(LockAction::EndTask(index)),
+                Target::LockRestart(index) => toggle_lock_restart(app, index),
+                Target::LockRow(index) => toggle_lock_row(app, index),
+                _ => {}
+            }
+            return;
+        }
         // Lat/lon nudge boxes only exist while the location editor is open.
         if matches!(
             target,
@@ -2822,6 +3949,10 @@ fn main_down(x: f32, y: f32) {
         }
         app.status = theme::status_line(&app.cfg);
     });
+    if let Some(action) = lock_action {
+        run_lock_action(action);
+        return;
+    }
     if slide_changed || switch_now {
         ensure_anim();
     }
