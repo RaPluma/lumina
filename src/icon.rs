@@ -6,6 +6,8 @@
 //! assets or decoders are involved, and every size (16 / 32 / 48 / 96 px) is
 //! rendered from the same geometry so it stays crisp.
 
+use std::path::{Path, PathBuf};
+
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -79,6 +81,40 @@ fn shade(x: f32, y: f32) -> Option<Rgb> {
 }
 /// Straight RGBA bytes at the requested size.
 pub fn render_rgba(size: u32) -> Vec<u8> {
+    render_with(size, shade)
+}
+
+/// Padlock glyph used by the Explorer "用 Lumina 查看占用" verb. The body is
+/// mauve, the shackle cream and the keyhole near-black navy, so the same icon
+/// stays readable on light and dark context menus.
+fn shade_lock(x: f32, y: f32) -> Option<Rgb> {
+    // Keyhole first: it sits inside the body.
+    let (kx, ky) = (0.5f32, 0.612f32);
+    let keyhole_d = ((x - kx).powi(2) + (y - ky).powi(2)).sqrt();
+    if keyhole_d <= 0.072 || (x >= 0.462 && x <= 0.538 && y >= 0.600 && y <= 0.716) {
+        return Some((0.07, 0.08, 0.17));
+    }
+    let body = inside_rect(x, 0.180, 0.820, y, 0.440, 0.870, 0.098);
+    if body {
+        let t = ((y - 0.440) / 0.430).clamp(0.0, 1.0);
+        return Some(mix((0.69, 0.45, 0.56), (0.50, 0.30, 0.41), t));
+    }
+    // Half-ring shackle above the body.
+    let (cx, cy) = (0.5f32, 0.440f32);
+    let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+    if y <= cy && (0.170..=0.258).contains(&d) {
+        let t = ((y - 0.182) / 0.258).clamp(0.0, 1.0);
+        return Some(mix((0.94, 0.89, 0.81), (0.78, 0.70, 0.64), t));
+    }
+    None
+}
+
+/// Render the locksmith padlock as straight RGBA.
+pub fn render_locksmith_rgba(size: u32) -> Vec<u8> {
+    render_with(size, shade_lock)
+}
+
+fn render_with(size: u32, shade: fn(f32, f32) -> Option<Rgb>) -> Vec<u8> {
     const SS: u32 = 4;
     let samples = (SS * SS) as f32;
     let mut out = vec![0u8; (size * size * 4) as usize];
@@ -109,6 +145,66 @@ pub fn render_rgba(size: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+/// One uncompressed 32 bpp BMP image as stored inside an .ico file.
+fn ico_image(size: u32) -> Vec<u8> {
+    let rgba = render_locksmith_rgba(size);
+    let side = size as usize;
+    let mut out = Vec::with_capacity(40 + side * side * 4 + side * (((side + 31) / 32) * 4));
+    for value in [40u32, size, size * 2] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&32u16.to_le_bytes()); // bit count
+    out.extend_from_slice(&0u32.to_le_bytes()); // compression
+    out.extend_from_slice(&0u32.to_le_bytes()); // image size
+    for _ in 0..4 {
+        out.extend_from_slice(&0u32.to_le_bytes()); // ppm / colours
+    }
+    // XOR bitmap: bottom-up rows of straight BGRA.
+    for y in (0..side).rev() {
+        for x in 0..side {
+            let index = (y * side + x) * 4;
+            out.push(rgba[index + 2]);
+            out.push(rgba[index + 1]);
+            out.push(rgba[index]);
+            out.push(rgba[index + 3]);
+        }
+    }
+    // AND mask: all zero, alpha does the work.
+    let mask_row = ((side + 31) / 32) * 4;
+    out.extend(std::iter::repeat_n(0u8, mask_row * side));
+    out
+}
+
+/// Write the multi-size padlock .ico next to the executable and return its path.
+/// Regenerated on every startup so icon tweaks ship without a build step.
+pub fn write_locksmith_ico(directory: &Path) -> Option<PathBuf> {
+    let sizes = [16u32, 20, 24, 32, 48];
+    let images: Vec<Vec<u8>> = sizes.iter().map(|size| ico_image(*size)).collect();
+    let mut data = Vec::new();
+    data.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    data.extend_from_slice(&1u16.to_le_bytes()); // icon
+    data.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * sizes.len();
+    for (image, size) in images.iter().zip(sizes) {
+        data.push(if size >= 256 { 0 } else { size as u8 });
+        data.push(if size >= 256 { 0 } else { size as u8 });
+        data.push(0); // palette
+        data.push(0); // reserved
+        data.extend_from_slice(&1u16.to_le_bytes()); // planes
+        data.extend_from_slice(&32u16.to_le_bytes()); // bits
+        data.extend_from_slice(&(image.len() as u32).to_le_bytes());
+        data.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += image.len();
+    }
+    for image in &images {
+        data.extend_from_slice(image);
+    }
+    let path = directory.join("lumina-locksmith.ico");
+    std::fs::write(&path, data).ok()?;
+    Some(path)
 }
 
 /// Premultiplied BGRA for a Direct2D bitmap.

@@ -2817,7 +2817,15 @@ fn register_context_menu() {
         return;
     };
     let exe = exe.display().to_string();
-    let icon = exe.clone();
+    // A padlock drawn by the same procedural renderer as the app icon keeps the
+    // verb recognisable and matches Lumina's palette. Fall back to the exe icon
+    // if the directory is not writable.
+    let icon = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
+        .and_then(|dir| icon::write_locksmith_ico(&dir))
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| exe.clone());
     let command_file = format!("\"{exe}\" --locksmith \"%1\"");
     let command_background = format!("\"{exe}\" --locksmith \"%V\"");
     let entries: [(&str, &str); 3] = [
